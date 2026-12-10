@@ -24,6 +24,17 @@ if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then
 end
 return 0
 """
+_MOVE_FIELD = """
+local value = redis.call('HGET', KEYS[1], ARGV[1])
+if value then
+  if redis.call('HEXISTS', KEYS[1], ARGV[2]) == 0 then
+    redis.call('HSET', KEYS[1], ARGV[2], value)
+  end
+  redis.call('HDEL', KEYS[1], ARGV[1])
+  return 1
+end
+return 0
+"""
 _COMPARE_AND_DELETE_KEY = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('DEL', KEYS[1])
@@ -52,6 +63,8 @@ class TranslationQueueStore(Protocol):
     def complete(self, project_id: str, item: PendingTranslation) -> bool: ...
 
     def retry_later(self, project_id: str, item: PendingTranslation) -> bool: ...
+
+    def move_pending(self, project_id: str, current_id: str, new_id: str) -> bool: ...
 
     def mark_flush_scheduled(self, project_id: str, *, ttl_seconds: int) -> bool: ...
 
@@ -145,6 +158,15 @@ class UpstashQueueStore:
                 _COMPARE_AND_SET_FIELD,
                 keys=[self._key("pending", project_id)],
                 args=[item.developer_id, item.raw, next_attempt_payload(item)],
+            )
+        )
+
+    def move_pending(self, project_id: str, current_id: str, new_id: str) -> bool:
+        return bool(
+            self._redis.eval(
+                _MOVE_FIELD,
+                keys=[self._key("pending", project_id)],
+                args=[current_id, new_id],
             )
         )
 

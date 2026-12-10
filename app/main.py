@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from qstash import Receiver
 from qstash.errors import SignatureError as QStashSignatureError
 
+from app.auto_keys import AutoDeveloperIdAssigner
 from app.backfill import BackfillResult, TranslationBackfill
 from app.batch import BatchTranslationWorker, FlushResult
 from app.config import Settings, get_settings
@@ -304,10 +305,24 @@ def get_batch_worker() -> BatchTranslationWorker:
     if queue is None:
         raise RuntimeError("Translation queue is not configured")
     store, scheduler = queue
+    developer_id_assigner = (
+        AutoDeveloperIdAssigner(
+            settings=settings,
+            ditto_client=DittoApiClient(
+                base_url=settings.ditto_api_base_url,
+                api_token=settings.ditto_api_token,
+                force_variant_creation=settings.ditto_force_variant_creation,
+            ),
+            store=store,
+        )
+        if settings.auto_developer_ids
+        else None
+    )
     return BatchTranslationWorker(
         settings=settings,
         store=store,
         scheduler=scheduler,
+        developer_id_assigner=developer_id_assigner,
         translator=GeminiTranslator(
             api_key=settings.gemini_api_key,
             model=settings.translation_model,

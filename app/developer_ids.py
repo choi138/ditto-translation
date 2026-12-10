@@ -151,8 +151,8 @@ def plan_developer_ids(
             skipped.append(DeveloperIdSkip(item.developer_id, "not linked in the Figma scope"))
             continue
 
-        base_id = _fit_length(_context_segments(item, nodes, leaf_variant_id), max_length)
-        new_id = _unique_id(base_id, reserved, max_length)
+        base_id = fit_developer_id(_context_segments(item, nodes, leaf_variant_id), max_length)
+        new_id = unique_developer_id(base_id, reserved, max_length)
         reserved.add(new_id)
         renames.append(DeveloperIdRename(current_id=item.developer_id, new_id=new_id))
 
@@ -210,7 +210,7 @@ def _context_segments(
     return screen, section, leaf
 
 
-def _fit_length(segments: tuple[str, str, str], max_length: int) -> str:
+def fit_developer_id(segments: tuple[str, str, str], max_length: int) -> str:
     screen, section, leaf = segments
     prefix = ".".join(part for part in (screen, section) if part)
     if not prefix:
@@ -221,7 +221,7 @@ def _fit_length(segments: tuple[str, str, str], max_length: int) -> str:
     return f"{prefix}.{_trim(leaf, room)}"
 
 
-def _unique_id(base_id: str, reserved: set[str], max_length: int) -> str:
+def unique_developer_id(base_id: str, reserved: set[str], max_length: int) -> str:
     if base_id not in reserved:
         return base_id
     counter = 2

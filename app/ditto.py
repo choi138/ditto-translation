@@ -22,6 +22,7 @@ class DittoTextItem:
     text: str
     component_id: str | None
     variant_texts: dict[str, str] = field(default_factory=dict)
+    block_name: str | None = None
 
 
 class DittoDeveloperIdClient(Protocol):
@@ -238,6 +239,9 @@ class DittoApiClient:
                 internal_id=_internal_text_item_id(row.get("url")),
                 text=str(row.get("text") or ""),
                 component_id=component_id if isinstance(component_id, str) else None,
+                block_name=block_name
+                if isinstance(block_name := row.get("blockName"), str)
+                else None,
             )
 
         for row in variant_rows:
