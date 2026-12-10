@@ -52,6 +52,38 @@ Health check:
 GET /health
 ```
 
+## Contextual Developer IDs
+
+Ditto generates Developer IDs from the base text (`tonghab-gwanri-2`). After a
+screen's text items are created and translated, rename them to keys such as
+`wellness_home_default.headertext.integrated_management`:
+
+- Set `DEVELOPER_ID_API_KEY` (bearer token for the endpoint) and
+  `FIGMA_API_TOKEN` (a Figma token that can read the design file).
+- Map Ditto project Developer IDs to Figma file keys in
+  `DITTO_PROJECT_FIGMA_FILES`, for example
+  `{"ditto-translation-test":"zxwm4zTG4uzPWHuntCPLtm"}`, or pass
+  `figmaFileKey` per request.
+- `DEVELOPER_ID_LEAF_LOCALE` (default `en`) selects the translation used for the
+  last key segment; `DEVELOPER_ID_MAX_LENGTH` (default `60`) must match the
+  Ditto workspace limit.
+
+Preview first, then apply by repeating the request without `dryRun`.
+`figmaNodeIds` should name the screen frames or component sets to scan; without
+it the whole Figma file is read.
+
+```bash
+curl -X POST https://<host>/developer-ids/assign \
+  -H "Authorization: Bearer $DEVELOPER_ID_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"projectId":"ditto-translation-test","figmaNodeIds":["1:1193"],"dryRun":true}'
+```
+
+Only Ditto-generated IDs (lowercase letters, digits, and hyphens) are renamed.
+Custom IDs, library-component items, and items outside the scanned Figma nodes
+are reported under `skipped`. Run this before developers adopt the old keys,
+because renamed IDs change the keys exported by `ditto pull`.
+
 ## Docker
 
 Build the production image locally:
