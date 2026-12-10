@@ -6,6 +6,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
+from app.batch import schedule_flush
 from app.config import Settings
 from app.ditto import DittoUpdateClient, PermanentDittoApiError
 from app.models import (
@@ -17,6 +18,7 @@ from app.models import (
     WebhookEvent,
     WebhookPayloadError,
 )
+from app.queue import FlushScheduler, TranslationQueueStore
 from app.retry import retry_call
 from app.security import (
     SignatureError,
@@ -37,14 +39,30 @@ class DittoTranslationService:
         store: TranslationStore,
         translator: Translator,
         ditto_client: DittoUpdateClient,
+        queue_store: TranslationQueueStore | None = None,
+        scheduler: FlushScheduler | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
         self._translator = translator
         self._ditto_client = ditto_client
+        self._queue_store = queue_store
+        self._scheduler = scheduler
 
     def process_webhook(self, raw_body: bytes, headers: Mapping[str, str]) -> ProcessResult:
         process_started_at = time.perf_counter()
+        self._verify_signature(raw_body, headers)
+        event_key = event_key_from_request(raw_body, headers)
+        if self._queue_store is not None and self._scheduler is not None:
+            return self._enqueue_webhook(raw_body, event_key, self._queue_store, self._scheduler)
+
+        event_start = self._store.begin_event(
+            event_key,
+            stale_after_seconds=self._settings.in_progress_event_timeout_seconds,
+        )
+        return self._process_synchronously(raw_body, event_key, event_start, process_started_at)
+
+    def _verify_signature(self, raw_body: bytes, headers: Mapping[str, str]) -> None:
         if self._settings.ditto_webhook_signing_key:
             verify_ditto_signature(
                 raw_body=raw_body,
@@ -59,11 +77,88 @@ class DittoTranslationService:
                 "DITTO_WEBHOOK_SIGNING_KEY is required unless ALLOW_UNSIGNED_WEBHOOKS=true"
             )
 
-        event_key = event_key_from_request(raw_body, headers)
-        event_start = self._store.begin_event(
-            event_key,
-            stale_after_seconds=self._settings.in_progress_event_timeout_seconds,
+    def _enqueue_webhook(
+        self,
+        raw_body: bytes,
+        event_key: str,
+        queue_store: TranslationQueueStore,
+        scheduler: FlushScheduler,
+    ) -> ProcessResult:
+        try:
+            payload = _json_object(raw_body)
+            change = self._extract_change(payload)
+        except WebhookPayloadError as exc:
+            logger.warning(
+                "Skipping malformed Ditto webhook event",
+                extra={"event_key": event_key, "error": str(exc)},
+            )
+            return ProcessResult(
+                outcome=ProcessOutcome.SKIPPED,
+                reason="malformed payload",
+                event_key=event_key,
+            )
+        if change is None:
+            return ProcessResult(
+                outcome=ProcessOutcome.SKIPPED,
+                reason="unsupported event or variant",
+                event_key=event_key,
+            )
+        if change.source_variant_id is not None:
+            return ProcessResult(
+                outcome=ProcessOutcome.SKIPPED,
+                reason="variant text change is not propagated",
+                event_key=event_key,
+                source_locale=change.source_locale,
+            )
+        if not queue_store.claim_event(
+            event_key, ttl_seconds=self._settings.event_dedup_ttl_seconds
+        ):
+            return ProcessResult(
+                outcome=ProcessOutcome.DUPLICATE,
+                reason="event already queued",
+                event_key=event_key,
+                source_locale=change.source_locale,
+            )
+
+        try:
+            queue_store.enqueue(change.project_id, change.developer_id, change.source_text)
+            schedule_flush(
+                store=queue_store,
+                scheduler=scheduler,
+                project_id=change.project_id,
+                delay_seconds=self._settings.flush_debounce_seconds,
+                ttl_seconds=self._settings.flush_schedule_ttl_seconds,
+            )
+        except Exception as exc:
+            queue_store.release_event(event_key)
+            logger.error(
+                "Failed to queue Ditto webhook event",
+                extra={"event_key": event_key, "error_type": exc.__class__.__name__},
+            )
+            raise
+
+        logger.info(
+            "Queued Ditto translation",
+            extra={
+                "event_key": event_key,
+                "project_id": change.project_id,
+                "developer_id": change.developer_id,
+            },
         )
+        return ProcessResult(
+            outcome=ProcessOutcome.QUEUED,
+            reason="queued for batch translation",
+            event_key=event_key,
+            source_locale=change.source_locale,
+        )
+
+    def _process_synchronously(
+        self,
+        raw_body: bytes,
+        event_key: str,
+        event_start: EventStart,
+        process_started_at: float,
+    ) -> ProcessResult:
         if event_start == EventStart.DUPLICATE:
             logger.info("Skipping duplicate Ditto webhook event", extra={"event_key": event_key})
             return ProcessResult(

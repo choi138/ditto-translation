@@ -54,6 +54,16 @@ class DittoUpdateClient(Protocol):
     ) -> None: ...
 
 
+class DittoBatchUpdateClient(Protocol):
+    def update_text_items(
+        self,
+        *,
+        project_id: str,
+        variant_id: str | None,
+        updates: Sequence[tuple[str, str]],
+    ) -> None: ...
+
+
 class DittoApiError(RuntimeError):
     """Raised when Ditto rejects an update request."""
 
@@ -145,6 +155,56 @@ class DittoApiClient:
             f"for project={project_id} developer_id={developer_id} locale={locale}: "
             f"status_code={response.status_code}"
         )
+
+    def update_text_items(
+        self,
+        *,
+        project_id: str,
+        variant_id: str | None,
+        updates: Sequence[tuple[str, str]],
+    ) -> None:
+        self._require_token()
+        for start in range(0, len(updates), RENAME_BATCH_SIZE):
+            batch = updates[start : start + RENAME_BATCH_SIZE]
+            payload: dict[str, object] = {
+                "projectId": project_id,
+                "updates": [
+                    {"developerId": developer_id, "text": text} for developer_id, text in batch
+                ],
+            }
+            if variant_id is not None:
+                payload["variantId"] = variant_id
+                if self._force_variant_creation:
+                    payload["forceVariantCreation"] = True
+            response = self._client.patch(
+                "textItems",
+                headers={"Authorization": self._api_token.strip()},
+                json=payload,
+            )
+            if 200 <= response.status_code < 300:
+                continue
+            error_type = (
+                PermanentDittoApiError
+                if _is_permanent_status(response.status_code)
+                else DittoApiError
+            )
+            logger.error(
+                "Ditto batch text update failed project=%s variant_id=%s item_count=%s "
+                "status_code=%s response_body=%s",
+                project_id,
+                variant_id,
+                len(batch),
+                response.status_code,
+                _safe_response_excerpt(
+                    response.text,
+                    sensitive_values=(self._api_token, *(text for _, text in batch)),
+                ),
+            )
+            raise error_type(
+                "Ditto batch text update failed "
+                f"for project={project_id} variant_id={variant_id}: "
+                f"status_code={response.status_code}"
+            )
 
     def list_project_text_items(
         self,

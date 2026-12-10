@@ -37,6 +37,23 @@ class Settings(BaseSettings):
     developer_id_leaf_locale: str = "en"
     developer_id_max_length: int = Field(default=60, ge=20)
 
+    kv_rest_api_url: str = ""
+    kv_rest_api_token: str = ""
+    qstash_url: str = "https://qstash.upstash.io"
+    qstash_token: str = ""
+    qstash_current_signing_key: str = ""
+    qstash_next_signing_key: str = ""
+    public_base_url: str = ""
+    translation_batch_size: int = Field(default=40, ge=1, le=100)
+    flush_max_items: int = Field(default=100, ge=1)
+    flush_debounce_seconds: int = Field(default=5, ge=0)
+    flush_retry_delay_seconds: int = Field(default=30, ge=0)
+    flush_schedule_ttl_seconds: int = Field(default=120, ge=1)
+    flush_lock_seconds: int = Field(default=280, ge=1)
+    flush_time_budget_seconds: int = Field(default=200, ge=1)
+    pending_max_attempts: int = Field(default=5, ge=1)
+    event_dedup_ttl_seconds: int = Field(default=7 * 24 * 3600, ge=60)
+
     base_locale: str = "ko"
 
     gemini_api_key: str = ""
@@ -98,6 +115,20 @@ class Settings(BaseSettings):
         if len(self.ditto_locale_variant_ids) < 2:
             raise ValueError("At least two locales are required")
         return self
+
+    @property
+    def queue_enabled(self) -> bool:
+        return all(
+            value.strip()
+            for value in (
+                self.kv_rest_api_url,
+                self.kv_rest_api_token,
+                self.qstash_token,
+                self.qstash_current_signing_key,
+                self.qstash_next_signing_key,
+                self.public_base_url,
+            )
+        )
 
     @property
     def supported_locales(self) -> tuple[str, ...]:

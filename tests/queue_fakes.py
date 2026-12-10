@@ -1,0 +1,129 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+
+from app.queue import PendingTranslation, decode_pending, encode_pending, next_attempt_payload
+
+
+@dataclass
+class InMemoryQueueStore:
+    events: set[str] = field(default_factory=set)
+    pending_items: dict[str, dict[str, str]] = field(default_factory=dict)
+    scheduled: set[str] = field(default_factory=set)
+    locks: dict[str, str] = field(default_factory=dict)
+    fail_enqueue: bool = False
+    on_complete: Callable[[str, PendingTranslation], None] | None = None
+
+    def claim_event(self, event_key: str, *, ttl_seconds: int) -> bool:
+        if event_key in self.events:
+            return False
+        self.events.add(event_key)
+        return True
+
+    def release_event(self, event_key: str) -> None:
+        self.events.discard(event_key)
+
+    def enqueue(self, project_id: str, developer_id: str, text: str) -> None:
+        if self.fail_enqueue:
+            raise RuntimeError("redis unavailable")
+        self.pending_items.setdefault(project_id, {})[developer_id] = encode_pending(text, 0)
+
+    def pending(self, project_id: str) -> list[PendingTranslation]:
+        items = (
+            decode_pending(developer_id, raw)
+            for developer_id, raw in self.pending_items.get(project_id, {}).items()
+        )
+        return sorted(
+            (item for item in items if item is not None), key=lambda item: item.developer_id
+        )
+
+    def complete(self, project_id: str, item: PendingTranslation) -> bool:
+        if self.on_complete is not None:
+            self.on_complete(project_id, item)
+        project = self.pending_items.get(project_id, {})
+        if project.get(item.developer_id) != item.raw:
+            return False
+        del project[item.developer_id]
+        return True
+
+    def retry_later(self, project_id: str, item: PendingTranslation) -> bool:
+        project = self.pending_items.get(project_id, {})
+        if project.get(item.developer_id) != item.raw:
+            return False
+        project[item.developer_id] = next_attempt_payload(item)
+        return True
+
+    def mark_flush_scheduled(self, project_id: str, *, ttl_seconds: int) -> bool:
+        if project_id in self.scheduled:
+            return False
+        self.scheduled.add(project_id)
+        return True
+
+    def clear_flush_scheduled(self, project_id: str) -> None:
+        self.scheduled.discard(project_id)
+
+    def acquire_flush_lock(self, project_id: str, *, ttl_seconds: int) -> str | None:
+        if project_id in self.locks:
+            return None
+        self.locks[project_id] = "token"
+        return "token"
+
+    def release_flush_lock(self, project_id: str, token: str) -> None:
+        if self.locks.get(project_id) == token:
+            del self.locks[project_id]
+
+
+@dataclass
+class FakeScheduler:
+    calls: list[tuple[str, int]] = field(default_factory=list)
+
+    def schedule(self, project_id: str, *, delay_seconds: int) -> None:
+        self.calls.append((project_id, delay_seconds))
+
+
+@dataclass
+class FakeBatchTranslator:
+    calls: list[dict[str, str]] = field(default_factory=list)
+    failures_remaining: int = 0
+    omit_ids: set[str] = field(default_factory=set)
+
+    def translate_batch(
+        self,
+        *,
+        source_locale: str,
+        target_locales: tuple[str, ...],
+        texts: Mapping[str, str],
+    ) -> dict[str, dict[str, str]]:
+        self.calls.append(dict(texts))
+        if self.failures_remaining:
+            self.failures_remaining -= 1
+            raise RuntimeError("429 RESOURCE_EXHAUSTED")
+        return {
+            item_id: {locale: f"{text} [{locale}]" for locale in target_locales}
+            for item_id, text in texts.items()
+            if item_id not in self.omit_ids
+        }
+
+
+@dataclass
+class FakeBatchDittoClient:
+    writes: list[tuple[str | None, list[tuple[str, str]]]] = field(default_factory=list)
+    permanent_ids: set[str] = field(default_factory=set)
+    transient_failures: int = 0
+
+    def update_text_items(
+        self,
+        *,
+        project_id: str,
+        variant_id: str | None,
+        updates: Sequence[tuple[str, str]],
+    ) -> None:
+        from app.ditto import PermanentDittoApiError
+
+        if self.transient_failures:
+            self.transient_failures -= 1
+            raise RuntimeError("Ditto 503")
+        if any(developer_id in self.permanent_ids for developer_id, _ in updates):
+            raise PermanentDittoApiError("Ditto 404")
+        self.writes.append((variant_id, list(updates)))

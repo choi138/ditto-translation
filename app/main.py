@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import hmac
+import json
 import logging
 from functools import lru_cache, partial
 
 from anyio.to_thread import run_sync
 from fastapi import FastAPI, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
+from qstash import Receiver
+from qstash.errors import SignatureError as QStashSignatureError
 
+from app.batch import BatchTranslationWorker, FlushResult
 from app.config import Settings, get_settings
 from app.developer_ids import (
     DeveloperIdAssigner,
@@ -17,6 +21,12 @@ from app.developer_ids import (
 from app.ditto import DittoApiClient, DittoApiError
 from app.figma import FigmaApiClient, FigmaApiError
 from app.models import EventInProgressError
+from app.queue import (
+    FLUSH_ENDPOINT_PATH,
+    QStashFlushScheduler,
+    UpstashQueueStore,
+    flush_callback_url,
+)
 from app.security import SignatureError
 from app.service import DittoTranslationService
 from app.store import TranslationStore
@@ -99,7 +109,69 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
         return developer_id_assignment_response(assignment)
 
+    @app.post(FLUSH_ENDPOINT_PATH)
+    async def flush_translations(request: Request) -> dict[str, object]:
+        settings = get_settings()
+        if not settings.queue_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Translation queue is not configured",
+            )
+        raw_body = await request.body()
+        verify_qstash_request(settings, request.headers.get("upstash-signature"), raw_body)
+        project_id = flush_project_id(raw_body)
+        result = await run_sync(get_batch_worker().flush, project_id)
+        return flush_response(result)
+
     return app
+
+
+def verify_qstash_request(settings: Settings, signature: str | None, raw_body: bytes) -> None:
+    if not signature:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing QStash signature",
+        )
+    receiver = Receiver(
+        current_signing_key=settings.qstash_current_signing_key,
+        next_signing_key=settings.qstash_next_signing_key,
+    )
+    try:
+        receiver.verify(
+            signature=signature,
+            body=raw_body.decode("utf-8"),
+            url=flush_callback_url(settings.public_base_url),
+            clock_tolerance=10,
+        )
+    except (QStashSignatureError, UnicodeDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid QStash signature",
+        ) from exc
+
+
+def flush_project_id(raw_body: bytes) -> str:
+    try:
+        payload = json.loads(raw_body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid flush payload"
+        ) from exc
+    project_id = payload.get("projectId") if isinstance(payload, dict) else None
+    if not isinstance(project_id, str) or not project_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="projectId is required")
+    return project_id
+
+
+def flush_response(result: FlushResult) -> dict[str, object]:
+    return {
+        "projectId": result.project_id,
+        "locked": result.locked,
+        "translated": result.translated,
+        "deferred": result.deferred,
+        "dropped": result.dropped,
+        "remaining": result.remaining,
+    }
 
 
 def authorize_developer_id_request(authorization: str | None, api_key: str) -> None:
@@ -152,11 +224,54 @@ def get_service() -> DittoTranslationService:
         api_token=settings.ditto_api_token,
         force_variant_creation=settings.ditto_force_variant_creation,
     )
+    queue = get_queue()
     return DittoTranslationService(
         settings=settings,
         store=store,
         translator=translator,
         ditto_client=ditto_client,
+        queue_store=queue[0] if queue else None,
+        scheduler=queue[1] if queue else None,
+    )
+
+
+@lru_cache
+def get_queue() -> tuple[UpstashQueueStore, QStashFlushScheduler] | None:
+    settings = get_settings()
+    if not settings.queue_enabled:
+        return None
+    return (
+        UpstashQueueStore(url=settings.kv_rest_api_url, token=settings.kv_rest_api_token),
+        QStashFlushScheduler(
+            token=settings.qstash_token,
+            base_url=settings.qstash_url,
+            callback_url=flush_callback_url(settings.public_base_url),
+        ),
+    )
+
+
+@lru_cache
+def get_batch_worker() -> BatchTranslationWorker:
+    settings = get_settings()
+    queue = get_queue()
+    if queue is None:
+        raise RuntimeError("Translation queue is not configured")
+    store, scheduler = queue
+    return BatchTranslationWorker(
+        settings=settings,
+        store=store,
+        scheduler=scheduler,
+        translator=GeminiTranslator(
+            api_key=settings.gemini_api_key,
+            model=settings.translation_model,
+            timeout_seconds=settings.translation_timeout_seconds,
+            batch_timeout_seconds=settings.translation_batch_timeout_seconds,
+        ),
+        ditto_client=DittoApiClient(
+            base_url=settings.ditto_api_base_url,
+            api_token=settings.ditto_api_token,
+            force_variant_creation=settings.ditto_force_variant_creation,
+        ),
     )
 
 
