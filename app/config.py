@@ -6,6 +6,8 @@ from pathlib import Path
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.figma import DITTO_FIGMA_PLUGIN_ID
+
 
 def _default_locale_variant_ids() -> dict[str, str | None]:
     return {"ko": "ko", "en": "en", "ja": "ja"}
@@ -26,6 +28,14 @@ class Settings(BaseSettings):
         default_factory=_default_locale_variant_ids
     )
     ditto_force_variant_creation: bool = False
+
+    figma_api_token: str = ""
+    figma_api_base_url: str = "https://api.figma.com/v1"
+    ditto_figma_plugin_id: str = DITTO_FIGMA_PLUGIN_ID
+    ditto_project_figma_files: dict[str, str] = Field(default_factory=dict)
+    developer_id_api_key: str = ""
+    developer_id_leaf_locale: str = "en"
+    developer_id_max_length: int = Field(default=60, ge=20)
 
     base_locale: str = "ko"
 

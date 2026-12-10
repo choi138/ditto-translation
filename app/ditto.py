@@ -2,12 +2,44 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Protocol
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
 logger = logging.getLogger(__name__)
 MAX_ERROR_RESPONSE_LOG_CHARS = 1000
+TEXT_ITEMS_PAGE_LIMIT = 500
+RENAME_BATCH_SIZE = 100
+
+
+@dataclass(frozen=True)
+class DittoTextItem:
+    developer_id: str
+    internal_id: str | None
+    text: str
+    component_id: str | None
+    variant_texts: dict[str, str] = field(default_factory=dict)
+
+
+class DittoDeveloperIdClient(Protocol):
+    def list_project_text_items(
+        self,
+        *,
+        project_id: str,
+        variant_ids: Sequence[str],
+    ) -> list[DittoTextItem]: ...
+
+    def list_workspace_developer_ids(self) -> set[str]: ...
+
+    def rename_text_items(
+        self,
+        *,
+        project_id: str,
+        renames: Sequence[tuple[str, str]],
+    ) -> None: ...
 
 
 class DittoUpdateClient(Protocol):
@@ -113,6 +145,132 @@ class DittoApiClient:
             f"for project={project_id} developer_id={developer_id} locale={locale}: "
             f"status_code={response.status_code}"
         )
+
+    def list_project_text_items(
+        self,
+        *,
+        project_id: str,
+        variant_ids: Sequence[str],
+    ) -> list[DittoTextItem]:
+        filter_payload: dict[str, object] = {"projects": [{"id": project_id}]}
+        if variant_ids:
+            filter_payload["variants"] = [
+                {"id": variant_id} for variant_id in ("base", *variant_ids)
+            ]
+        rows = self._list_text_item_rows(
+            {"filter": json.dumps(filter_payload), "includeUrl": "true"},
+        )
+
+        items: dict[str, DittoTextItem] = {}
+        variant_rows: list[dict[str, Any]] = []
+        for row in rows:
+            developer_id = row.get("id")
+            if not isinstance(developer_id, str):
+                continue
+            if row.get("variantId") is not None:
+                variant_rows.append(row)
+                continue
+            if developer_id in items:
+                continue
+            component_id = row.get("componentId")
+            items[developer_id] = DittoTextItem(
+                developer_id=developer_id,
+                internal_id=_internal_text_item_id(row.get("url")),
+                text=str(row.get("text") or ""),
+                component_id=component_id if isinstance(component_id, str) else None,
+            )
+
+        for row in variant_rows:
+            item = items.get(str(row.get("id")))
+            variant_id = row.get("variantId")
+            if item is not None and isinstance(variant_id, str):
+                item.variant_texts.setdefault(variant_id, str(row.get("text") or ""))
+        return list(items.values())
+
+    def list_workspace_developer_ids(self) -> set[str]:
+        return {
+            developer_id
+            for row in self._list_text_item_rows({})
+            if isinstance(developer_id := row.get("id"), str)
+        }
+
+    def rename_text_items(
+        self,
+        *,
+        project_id: str,
+        renames: Sequence[tuple[str, str]],
+    ) -> None:
+        self._require_token()
+        for start in range(0, len(renames), RENAME_BATCH_SIZE):
+            batch = renames[start : start + RENAME_BATCH_SIZE]
+            response = self._client.patch(
+                "textItems",
+                headers={"Authorization": self._api_token.strip()},
+                json={
+                    "projectId": project_id,
+                    "updates": [
+                        {"developerId": current_id, "newDeveloperId": new_id}
+                        for current_id, new_id in batch
+                    ],
+                },
+            )
+            if 200 <= response.status_code < 300:
+                continue
+            error_type = (
+                PermanentDittoApiError
+                if _is_permanent_status(response.status_code)
+                else DittoApiError
+            )
+            logger.error(
+                "Ditto developer ID rename failed project=%s status_code=%s response_body=%s",
+                project_id,
+                response.status_code,
+                _safe_response_excerpt(response.text, sensitive_values=(self._api_token,)),
+            )
+            raise error_type(
+                "Ditto developer ID rename failed "
+                f"for project={project_id}: status_code={response.status_code}"
+            )
+
+    def _list_text_item_rows(self, params: dict[str, str]) -> list[dict[str, Any]]:
+        self._require_token()
+        rows: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while True:
+            page_params = {**params, "limit": str(TEXT_ITEMS_PAGE_LIMIT)}
+            if cursor:
+                page_params["cursor"] = cursor
+            response = self._client.get(
+                "textItems",
+                headers={"Authorization": self._api_token.strip()},
+                params=page_params,
+            )
+            if not 200 <= response.status_code < 300:
+                raise DittoApiError(
+                    f"Ditto text item listing failed: status_code={response.status_code}"
+                )
+            payload = response.json()
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(data, list):
+                raise DittoApiError("Ditto text item listing returned an unexpected shape")
+            rows.extend(row for row in data if isinstance(row, dict))
+            next_cursor = payload.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor:
+                return rows
+            cursor = next_cursor
+
+    def _require_token(self) -> None:
+        if not self._api_token:
+            raise DittoApiError("DITTO_API_TOKEN is required to call the Ditto API")
+
+
+def _internal_text_item_id(url: object) -> str | None:
+    if not isinstance(url, str):
+        return None
+    values = parse_qs(urlsplit(url).query).get("selectedTextItemIds")
+    if not values:
+        return None
+    return values[0].split(",")[0] or None
 
 
 def _is_permanent_status(status_code: int) -> bool:
