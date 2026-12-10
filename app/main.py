@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from qstash import Receiver
 from qstash.errors import SignatureError as QStashSignatureError
 
+from app.backfill import BackfillResult, TranslationBackfill
 from app.batch import BatchTranslationWorker, FlushResult
 from app.config import Settings, get_settings
 from app.developer_ids import (
@@ -39,6 +40,13 @@ class DeveloperIdAssignRequest(BaseModel):
     project_id: str = Field(alias="projectId", min_length=1)
     figma_file_key: str | None = Field(default=None, alias="figmaFileKey")
     figma_node_ids: list[str] = Field(default_factory=list, alias="figmaNodeIds")
+    dry_run: bool = Field(default=False, alias="dryRun")
+
+
+class BackfillRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    project_id: str = Field(alias="projectId", min_length=1)
     dry_run: bool = Field(default=False, alias="dryRun")
 
 
@@ -123,7 +131,42 @@ def create_app() -> FastAPI:
         result = await run_sync(get_batch_worker().flush, project_id)
         return flush_response(result)
 
+    @app.post("/translations/backfill")
+    async def backfill_translations(body: BackfillRequest, request: Request) -> dict[str, object]:
+        settings = get_settings()
+        authorize_admin_request(
+            request.headers.get("authorization"),
+            settings.developer_id_api_key,
+            feature="Translation backfill",
+        )
+        if not settings.queue_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Translation queue is not configured",
+            )
+        try:
+            result = await run_sync(
+                partial(
+                    get_translation_backfill().backfill,
+                    project_id=body.project_id,
+                    dry_run=body.dry_run,
+                )
+            )
+        except DittoApiError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        return backfill_response(result)
+
     return app
+
+
+def backfill_response(result: BackfillResult) -> dict[str, object]:
+    return {
+        "projectId": result.project_id,
+        "dryRun": result.dry_run,
+        "queued": 0 if result.dry_run else len(result.missing),
+        "missing": list(result.missing),
+        "skippedComponents": list(result.skipped_components),
+    }
 
 
 def verify_qstash_request(settings: Settings, signature: str | None, raw_body: bytes) -> None:
@@ -175,16 +218,20 @@ def flush_response(result: FlushResult) -> dict[str, object]:
 
 
 def authorize_developer_id_request(authorization: str | None, api_key: str) -> None:
+    authorize_admin_request(authorization, api_key, feature="Developer ID assignment")
+
+
+def authorize_admin_request(authorization: str | None, api_key: str, *, feature: str) -> None:
     if not api_key.strip():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Developer ID assignment is not configured",
+            detail=f"{feature} is not configured",
         )
     provided = (authorization or "").removeprefix("Bearer ").strip()
     if not hmac.compare_digest(provided.encode(), api_key.strip().encode()):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid developer ID assignment credentials",
+            detail=f"Invalid {feature.lower()} credentials",
         )
 
 
@@ -267,6 +314,25 @@ def get_batch_worker() -> BatchTranslationWorker:
             timeout_seconds=settings.translation_timeout_seconds,
             batch_timeout_seconds=settings.translation_batch_timeout_seconds,
         ),
+        ditto_client=DittoApiClient(
+            base_url=settings.ditto_api_base_url,
+            api_token=settings.ditto_api_token,
+            force_variant_creation=settings.ditto_force_variant_creation,
+        ),
+    )
+
+
+@lru_cache
+def get_translation_backfill() -> TranslationBackfill:
+    settings = get_settings()
+    queue = get_queue()
+    if queue is None:
+        raise RuntimeError("Translation queue is not configured")
+    store, scheduler = queue
+    return TranslationBackfill(
+        settings=settings,
+        store=store,
+        scheduler=scheduler,
         ditto_client=DittoApiClient(
             base_url=settings.ditto_api_base_url,
             api_token=settings.ditto_api_token,
