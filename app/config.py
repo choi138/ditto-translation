@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     translation_model: str = "gemini-3.1-flash-lite"
     translation_timeout_seconds: float = Field(default=10.0, gt=0)
+    translation_batch_timeout_seconds: float = Field(default=60.0, gt=0)
 
     sqlite_path: Path = Path("var/app.sqlite3")
     webhook_timestamp_tolerance_seconds: int = 360
