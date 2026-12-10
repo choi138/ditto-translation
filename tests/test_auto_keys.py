@@ -212,3 +212,47 @@ def test_flush_survives_assigner_errors(settings: Settings) -> None:
 
     assert result.translated == 1
     assert store.locks == {}
+
+
+class RejectingDittoIds(FakeDittoIds):
+    def __init__(self, items: Sequence[DittoTextItem], rejected: set[str]) -> None:
+        super().__init__(items)
+        self.rejected = rejected
+        self.batches: list[list[tuple[str, str]]] = []
+
+    def rename_text_items(self, *, project_id: str, renames: Sequence[tuple[str, str]]) -> None:
+        from app.ditto import PermanentDittoApiError
+
+        self.batches.append(list(renames))
+        if any(new_id in self.rejected for _, new_id in renames):
+            raise PermanentDittoApiError("Ditto 400")
+        self.renamed.append(list(renames))
+
+
+def test_keys_never_end_with_a_plural_suffix(settings: Settings) -> None:
+    ditto = FakeDittoIds([item("byeol-hana-1"), item("dul-1")])
+    assigner = AutoDeveloperIdAssigner(
+        settings=settings, ditto_client=ditto, store=InMemoryQueueStore()
+    )
+
+    renames = assigner.assign(PROJECT, {"byeol-hana-1": "Star one me one", "dul-1": "Two"})
+
+    assert [rename.new_id for rename in renames] == [
+        "ditto_translation_test.star_one_me_one_text",
+        "ditto_translation_test.two_text",
+    ]
+
+
+def test_one_rejected_rename_does_not_block_the_others(settings: Settings) -> None:
+    ditto = RejectingDittoIds(
+        [item("hom-1"), item("geongang-2")], rejected={"ditto_translation_test.health"}
+    )
+    assigner = AutoDeveloperIdAssigner(
+        settings=settings, ditto_client=ditto, store=InMemoryQueueStore()
+    )
+
+    renames = assigner.assign(PROJECT, {"hom-1": "Home", "geongang-2": "Health"})
+
+    assert renames == [DeveloperIdRename("hom-1", "ditto_translation_test.home")]
+    assert ditto.renamed == [[("hom-1", "ditto_translation_test.home")]]
+    assert len(ditto.batches) == 3

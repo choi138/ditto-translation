@@ -5,6 +5,7 @@
 - [x] 1.1 Carry the Ditto block name on listed text items.
 - [x] 1.2 Plan `{project}.{block}.{english}` keys for Ditto-generated IDs with workspace uniqueness and length trimming.
 - [x] 1.3 Rename after each flush when `AUTO_DEVELOPER_IDS` is true, move queued edits to the new IDs, and keep the flush successful on failure.
+- [x] 1.4 Avoid plural suffixes reserved by Ditto and retry rejected batches one rename at a time.
 
 ## 2. Tests, docs, and validation
 

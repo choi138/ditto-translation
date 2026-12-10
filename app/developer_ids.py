@@ -7,7 +7,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from app.config import Settings
-from app.ditto import DittoDeveloperIdClient, DittoTextItem
+from app.ditto import DittoDeveloperIdClient, DittoTextItem, PermanentDittoApiError
 from app.figma import DittoLinkedTextNode, FigmaDocumentClient, collect_ditto_text_nodes
 
 logger = logging.getLogger(__name__)
@@ -15,6 +15,10 @@ logger = logging.getLogger(__name__)
 AUTO_GENERATED_DEVELOPER_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 COMMON_SCREEN = "common"
 FALLBACK_LEAF = "text"
+# Ditto appends plural forms (`key_one`, `key_other`) on export, so it rejects
+# developer IDs that already end with one of these words.
+_RESERVED_PLURAL_SUFFIX = re.compile(r"[._-](?:zero|one|two|few|many|other)$")
+_RESERVED_SUFFIX_ESCAPE = "_text"
 _APPLIED_VARIANT_PREFIX = re.compile(r"^\[🔀[^\]]*\]\s*•?\s*")
 _APOSTROPHES = re.compile("['\u2019]")
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -106,9 +110,14 @@ class DeveloperIdAssigner:
             max_length=self._settings.developer_id_max_length,
         )
         if plan.renames and not dry_run:
-            self._ditto_client.rename_text_items(
-                project_id=project_id,
-                renames=[(rename.current_id, rename.new_id) for rename in plan.renames],
+            applied = apply_renames(self._ditto_client, project_id, plan.renames)
+            rejected = [rename for rename in plan.renames if rename not in applied]
+            plan = DeveloperIdPlan(
+                renames=tuple(applied),
+                skipped=plan.skipped
+                + tuple(
+                    DeveloperIdSkip(rename.current_id, "rejected by Ditto") for rename in rejected
+                ),
             )
         logger.info(
             "Planned contextual Ditto developer IDs",
@@ -210,15 +219,53 @@ def _context_segments(
     return screen, section, leaf
 
 
+def apply_renames(
+    client: DittoDeveloperIdClient,
+    project_id: str,
+    renames: Sequence[DeveloperIdRename],
+) -> list[DeveloperIdRename]:
+    pairs = [(rename.current_id, rename.new_id) for rename in renames]
+    try:
+        client.rename_text_items(project_id=project_id, renames=pairs)
+        return list(renames)
+    except PermanentDittoApiError:
+        pass
+
+    # Ditto rejects a whole batch for one invalid ID, so retry one by one.
+    applied: list[DeveloperIdRename] = []
+    for rename in renames:
+        try:
+            client.rename_text_items(
+                project_id=project_id, renames=[(rename.current_id, rename.new_id)]
+            )
+        except PermanentDittoApiError:
+            logger.warning(
+                "Ditto rejected a developer ID rename",
+                extra={"project_id": project_id, "developer_id": rename.current_id},
+            )
+            continue
+        applied.append(rename)
+    return applied
+
+
 def fit_developer_id(segments: tuple[str, str, str], max_length: int) -> str:
     screen, section, leaf = segments
     prefix = ".".join(part for part in (screen, section) if part)
     if not prefix:
-        return _trim(leaf, max_length)
+        return _avoid_reserved_suffix(_trim(leaf, max_length), max_length)
     room = max_length - len(prefix) - 1
     if room < 1:
-        return _trim(prefix, max_length)
-    return f"{prefix}.{_trim(leaf, room)}"
+        return _avoid_reserved_suffix(_trim(prefix, max_length), max_length)
+    return _avoid_reserved_suffix(f"{prefix}.{_trim(leaf, room)}", max_length)
+
+
+def _avoid_reserved_suffix(developer_id: str, max_length: int) -> str:
+    if not _RESERVED_PLURAL_SUFFIX.search(developer_id):
+        return developer_id
+    trimmed = _trim(developer_id, max_length - len(_RESERVED_SUFFIX_ESCAPE))
+    if _RESERVED_PLURAL_SUFFIX.search(trimmed) or trimmed == developer_id:
+        return f"{trimmed}{_RESERVED_SUFFIX_ESCAPE}"
+    return trimmed
 
 
 def unique_developer_id(base_id: str, reserved: set[str], max_length: int) -> str:

@@ -23,6 +23,10 @@ The system SHALL expose an authenticated endpoint that plans contextual Develope
 - **WHEN** an authorized caller requests an assignment without `dryRun`
 - **THEN** the system renames every planned text item through Ditto and returns the applied renames and skipped items
 
+#### Scenario: Renames rejected by Ditto are reported
+- **WHEN** Ditto rejects a rename while applying the plan
+- **THEN** the system applies the other renames and reports the rejected item as skipped
+
 #### Scenario: Project without a Figma file is rejected
 - **WHEN** the request names a project with no Figma file in the request or in `DITTO_PROJECT_FIGMA_FILES`
 - **THEN** the system rejects the request as invalid without renaming anything
@@ -49,6 +53,10 @@ The system SHALL build each Developer ID as `{screen}.{section}.{leaf}` in lower
 #### Scenario: IDs are unique within the workspace
 - **WHEN** a planned Developer ID already exists in the workspace or in the same plan
 - **THEN** the system appends the smallest free numeric suffix such as `_2`
+
+#### Scenario: IDs avoid suffixes Ditto reserves for plurals
+- **WHEN** a planned Developer ID ends with `_zero`, `_one`, `_two`, `_few`, `_many`, or `_other`
+- **THEN** the system appends `_text` so Ditto accepts the ID
 
 #### Scenario: IDs respect the maximum length
 - **WHEN** a planned Developer ID would exceed `DEVELOPER_ID_MAX_LENGTH`
