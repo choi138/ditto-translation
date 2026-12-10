@@ -120,6 +120,24 @@ class DittoTranslationService:
                     source_locale=change.source_locale,
                 )
 
+            if change.source_variant_id is not None:
+                self._store.finish_event(event_key, status="skipped")
+                logger.info(
+                    "Skipping variant text change because only base text is translated",
+                    extra={
+                        "event_key": event_key,
+                        "project_id": change.project_id,
+                        "developer_id": change.developer_id,
+                        "source_locale": change.source_locale,
+                    },
+                )
+                return ProcessResult(
+                    outcome=ProcessOutcome.SKIPPED,
+                    reason="variant text change is not propagated",
+                    event_key=event_key,
+                    source_locale=change.source_locale,
+                )
+
             target_locales = tuple(
                 locale
                 for locale in self._settings.supported_locales

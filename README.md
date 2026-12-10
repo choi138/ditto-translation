@@ -4,10 +4,11 @@ Python FastAPI service for translating Ditto text changes through the Gemini API
 
 ## Behavior
 
-- `ko` changes update `en` and `ja`.
-- `en` changes update `ko` and `ja`.
-- `ja` changes update `ko` and `en`.
-- The changed source locale is never overwritten.
+- Created or changed `ko` base text updates `en` and `ja`, and syncs the `ko`
+  variant when one is configured.
+- Edits to an `en`, `ja`, or `ko` variant stay in that variant and are not
+  translated into other locales.
+- The base text is never overwritten.
 - Webhook request IDs are stored in SQLite for idempotency.
 - Failed events are marked retryable so Ditto delivery retries can run again.
 - Self-generated Ditto updates are remembered briefly and skipped when Ditto echoes

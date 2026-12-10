@@ -186,43 +186,54 @@ def test_processed_event_logs_stage_durations(
     assert isinstance(record_fields["duration_ms"], float)
 
 
-def test_en_variant_change_uses_variant_text_after_and_updates_ko_and_ja(
+@pytest.mark.parametrize(
+    ("variant_id", "text_after"),
+    [("en", "wellness-test"), ("ja", "ウェルネス"), ("ko", "직접 수정한 한국어")],
+)
+def test_variant_change_is_not_propagated_to_other_locales(
+    service: DittoTranslationService,
+    fakes: tuple[FakeTranslator, FakeDittoClient],
+    signing_key: str,
+    variant_id: str,
+    text_after: str,
+) -> None:
+    translator, ditto = fakes
+    payload = variant_payload(variant_id=variant_id, text_after=text_after)
+
+    result = process(service, payload, signing_key, f"req-variant-{variant_id}")
+    duplicate = process(service, payload, signing_key, f"req-variant-{variant_id}")
+
+    assert result.outcome == ProcessOutcome.SKIPPED
+    assert result.reason == "variant text change is not propagated"
+    assert result.source_locale == variant_id
+    assert result.updated_locales == ()
+    assert duplicate.outcome == ProcessOutcome.DUPLICATE
+    assert translator.calls == []
+    assert ditto.updates == []
+
+
+def test_base_change_after_variant_edit_retranslates_all_targets(
     service: DittoTranslationService,
     fakes: tuple[FakeTranslator, FakeDittoClient],
     signing_key: str,
 ) -> None:
     translator, ditto = fakes
-    payload = variant_payload(variant_id="en", text_after="Checkout")
+    process(
+        service,
+        variant_payload(variant_id="en", text_after="wellness-test"),
+        signing_key,
+        "req-en-manual",
+    )
 
-    result = process(service, payload, signing_key, "req-2")
-
-    assert result.outcome == ProcessOutcome.PROCESSED
-    assert result.source_locale == "en"
-    assert result.updated_locales == ("ko", "ja")
-    assert translator.calls == [("en", ("ko", "ja"), "Checkout")]
-    assert [(update.locale, update.variant_id) for update in ditto.updates] == [
-        ("ko", "ko"),
-        ("ja", "ja"),
-    ]
-
-
-def test_ko_variant_change_is_supported_when_base_has_variant_id(
-    service: DittoTranslationService,
-    fakes: tuple[FakeTranslator, FakeDittoClient],
-    signing_key: str,
-) -> None:
-    translator, ditto = fakes
-    payload = variant_payload(variant_id="ko", text_after="안녕하세요")
-
-    result = process(service, payload, signing_key, "req-ko-variant")
+    result = process(service, base_payload(text_after="웰니스"), signing_key, "req-base-after")
 
     assert result.outcome == ProcessOutcome.PROCESSED
-    assert result.source_locale == "ko"
-    assert result.updated_locales == ("en", "ja")
-    assert translator.calls == [("ko", ("en", "ja"), "안녕하세요")]
-    assert [(update.locale, update.variant_id) for update in ditto.updates] == [
-        ("en", "en"),
-        ("ja", "ja"),
+    assert result.updated_locales == ("ko", "en", "ja")
+    assert translator.calls == [("ko", ("en", "ja"), "웰니스")]
+    assert [(update.locale, update.text) for update in ditto.updates] == [
+        ("ko", "웰니스"),
+        ("en", "웰니스 [en]"),
+        ("ja", "웰니스 [ja]"),
     ]
 
 
@@ -539,8 +550,9 @@ def test_failed_ditto_update_does_not_create_self_generated_marker(
     real_en_edit = variant_payload(variant_id="en", text_after="실패한 업데이트 [en]")
     result = process(service, real_en_edit, signing_key, "req-real-en-after-failure")
 
-    assert result.outcome == ProcessOutcome.PROCESSED
-    assert len(translator.calls) == 2
+    assert result.outcome == ProcessOutcome.SKIPPED
+    assert result.reason == "variant text change is not propagated"
+    assert len(translator.calls) == 1
 
 
 def test_source_variant_marker_is_preserved_when_later_target_update_fails(
