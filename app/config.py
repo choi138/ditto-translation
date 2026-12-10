@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     developer_id_api_key: str = ""
     developer_id_leaf_locale: str = "en"
     developer_id_max_length: int = Field(default=60, ge=20)
+    auto_developer_ids: bool = False
 
     kv_rest_api_url: str = ""
     kv_rest_api_token: str = ""

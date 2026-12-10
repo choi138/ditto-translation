@@ -4,6 +4,7 @@ import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Protocol
 
 from app.config import Settings
 from app.ditto import DittoBatchUpdateClient, PermanentDittoApiError
@@ -12,6 +13,10 @@ from app.retry import retry_call
 from app.translator import BatchTranslator
 
 logger = logging.getLogger(__name__)
+
+
+class DeveloperIdAutoAssigner(Protocol):
+    def assign(self, project_id: str, leaf_texts: dict[str, str]) -> object: ...
 
 
 @dataclass(frozen=True)
@@ -29,6 +34,7 @@ class _ChunkOutcome:
     translated: int = 0
     deferred: int = 0
     dropped: int = 0
+    leaf_texts: tuple[tuple[str, str], ...] = ()
 
 
 class BatchTranslationWorker:
@@ -42,6 +48,7 @@ class BatchTranslationWorker:
         ditto_client: DittoBatchUpdateClient,
         clock: Callable[[], float] = time.monotonic,
         sleep_func: Callable[[float], None] = time.sleep,
+        developer_id_assigner: DeveloperIdAutoAssigner | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
@@ -50,6 +57,7 @@ class BatchTranslationWorker:
         self._ditto_client = ditto_client
         self._clock = clock
         self._sleep = sleep_func
+        self._developer_id_assigner = developer_id_assigner
 
     def flush(self, project_id: str) -> FlushResult:
         token = self._store.acquire_flush_lock(
@@ -79,7 +87,16 @@ class BatchTranslationWorker:
                     translated=totals.translated + outcome.translated,
                     deferred=totals.deferred + outcome.deferred,
                     dropped=totals.dropped + outcome.dropped,
+                    leaf_texts=totals.leaf_texts + outcome.leaf_texts,
                 )
+            if self._developer_id_assigner is not None and totals.leaf_texts:
+                try:
+                    self._developer_id_assigner.assign(project_id, dict(totals.leaf_texts))
+                except Exception as exc:
+                    logger.warning(
+                        "Automatic developer ID assignment raised; translations are kept",
+                        extra={"project_id": project_id, "error_type": exc.__class__.__name__},
+                    )
         finally:
             self._store.release_flush_lock(project_id, token)
 
@@ -189,6 +206,8 @@ class BatchTranslationWorker:
 
         translated = 0
         dropped = outcome.dropped
+        leaf_texts: list[tuple[str, str]] = []
+        leaf_locale = self._settings.developer_id_leaf_locale
         retry_items: list[PendingTranslation] = []
         for item in ready:
             if item.developer_id in permanent_ids:
@@ -202,11 +221,18 @@ class BatchTranslationWorker:
                 retry_items.append(item)
             elif self._store.complete(project_id, item):
                 translated += 1
+                leaf_texts.append(
+                    (
+                        item.developer_id,
+                        translations[item.developer_id].get(leaf_locale, item.text),
+                    )
+                )
         retried = self._defer(project_id, retry_items)
         return _ChunkOutcome(
             translated=translated,
             deferred=outcome.deferred + retried.deferred,
             dropped=dropped + retried.dropped,
+            leaf_texts=tuple(leaf_texts),
         )
 
     def _write(

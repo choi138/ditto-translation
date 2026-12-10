@@ -379,6 +379,13 @@ class FakeRedis:
         return dict(self.hashes.get(key, {}))
 
     def eval(self, script: str, keys: list[str], args: list[str]) -> int:
+        if "HEXISTS" in script:
+            fields = self.hashes.get(keys[0], {})
+            if args[0] not in fields:
+                return 0
+            value = fields.pop(args[0])
+            fields.setdefault(args[1], value)
+            return 1
         if "HDEL" in script:
             if self.hashes.get(keys[0], {}).get(args[0]) == args[1]:
                 del self.hashes[keys[0]][args[0]]
@@ -566,3 +573,15 @@ def test_flush_endpoint_is_unavailable_without_queue_settings(
     response = client.post("/jobs/translate", json={"projectId": PROJECT})
 
     assert response.status_code == 503
+
+
+def test_upstash_store_moves_pending_items_to_a_new_id() -> None:
+    redis = FakeRedis()
+    store = UpstashQueueStore(url="", token="", client=redis)
+    store.enqueue(PROJECT, "hom-1", "홈")
+
+    assert store.move_pending(PROJECT, "hom-1", "app.home")
+    assert not store.move_pending(PROJECT, "missing", "app.other")
+    assert [(item.developer_id, item.text) for item in store.pending(PROJECT)] == [
+        ("app.home", "홈")
+    ]

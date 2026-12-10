@@ -54,6 +54,14 @@ class InMemoryQueueStore:
         project[item.developer_id] = next_attempt_payload(item)
         return True
 
+    def move_pending(self, project_id: str, current_id: str, new_id: str) -> bool:
+        project = self.pending_items.get(project_id, {})
+        if current_id not in project:
+            return False
+        value = project.pop(current_id)
+        project.setdefault(new_id, value)
+        return True
+
     def mark_flush_scheduled(self, project_id: str, *, ttl_seconds: int) -> bool:
         if project_id in self.scheduled:
             return False
