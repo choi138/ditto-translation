@@ -89,8 +89,9 @@ Ditto data, so no Figma setup is needed:
 
 Only Ditto-generated IDs (lowercase letters, digits, and hyphens) are renamed;
 custom IDs and library component items are kept. Keys are unique across the
-workspace (`_2`, `_3`, ...) and trimmed at word boundaries to
-`DEVELOPER_ID_MAX_LENGTH`. To group a screen, create a block from the Ditto
+workspace (`_2`, `_3`, ...), trimmed at word boundaries to
+`DEVELOPER_ID_MAX_LENGTH`, and get `_text` appended when they would end with a
+plural suffix Ditto reserves (`_one`, `_other`, ...). To group a screen, create a block from the Ditto
 Figma plugin (`…` > Create block) when creating its text items. Renaming is
 best effort: a failure is logged and the Ditto IDs stay. Use
 `POST /developer-ids/assign` below for Figma-based screen and section keys.

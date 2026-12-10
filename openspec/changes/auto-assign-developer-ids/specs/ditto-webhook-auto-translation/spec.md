@@ -19,6 +19,14 @@ When the queue is enabled and `AUTO_DEVELOPER_IDS` is true, the system SHALL ren
 - **WHEN** the planned key already exists in the workspace or in the same flush
 - **THEN** the system appends the smallest free numeric suffix such as `_2`
 
+#### Scenario: Keys avoid suffixes Ditto reserves for plurals
+- **WHEN** a planned key ends with `_zero`, `_one`, `_two`, `_few`, `_many`, or `_other`
+- **THEN** the system appends `_text` so Ditto accepts the key
+
+#### Scenario: One rejected rename does not block the others
+- **WHEN** Ditto rejects a batch of renames
+- **THEN** the system retries each rename alone, keeps the Ditto ID of each rejected item, and applies the rest
+
 #### Scenario: Queued edits follow the rename
 - **WHEN** a text item that is renamed has a newer base text waiting in the queue under its old Developer ID
 - **THEN** the queued text moves to the new Developer ID

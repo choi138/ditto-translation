@@ -484,3 +484,34 @@ def test_assign_endpoint_requires_api_key(
             "renamed": [{"from": "hom-1", "to": "checkout.home"}],
             "skipped": [],
         }
+
+
+@pytest.mark.parametrize(
+    ("english", "expected"),
+    [
+        ("Star one me one", "wellness_home_default.star_one_me_one_text"),
+        ("Other", "wellness_home_default.other_text"),
+        ("Someone", "wellness_home_default.someone"),
+    ],
+)
+def test_plan_avoids_plural_suffixes_reserved_by_ditto(english: str, expected: str) -> None:
+    renames, _ = plan([item("byeol-1", "a1", english)], [text_node("a1", SCREEN)])
+
+    assert renames == [DeveloperIdRename("byeol-1", expected)]
+
+
+def test_assigner_reports_renames_rejected_by_ditto(assigner_settings: Settings) -> None:
+    from app.ditto import PermanentDittoApiError
+
+    class RejectingDitto(FakeDittoClient):
+        def rename_text_items(self, *, project_id: str, renames: Sequence[tuple[str, str]]) -> None:
+            raise PermanentDittoApiError("Ditto 400")
+
+    assigner = DeveloperIdAssigner(
+        settings=assigner_settings, ditto_client=RejectingDitto(), figma_client=FakeFigmaClient()
+    )
+
+    result = assigner.assign(project_id="app")
+
+    assert result.plan.renames == ()
+    assert result.plan.skipped == (DeveloperIdSkip("hom-1", "rejected by Ditto"),)

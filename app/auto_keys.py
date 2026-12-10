@@ -8,6 +8,7 @@ from app.developer_ids import (
     AUTO_GENERATED_DEVELOPER_ID,
     FALLBACK_LEAF,
     DeveloperIdRename,
+    apply_renames,
     fit_developer_id,
     slugify,
     unique_developer_id,
@@ -44,12 +45,8 @@ class AutoDeveloperIdAssigner:
             return []
 
         try:
-            renames = self._plan(project_id, candidates)
-            if renames:
-                self._ditto_client.rename_text_items(
-                    project_id=project_id,
-                    renames=[(rename.current_id, rename.new_id) for rename in renames],
-                )
+            planned = self._plan(project_id, candidates)
+            renames = apply_renames(self._ditto_client, project_id, planned) if planned else []
         except Exception as exc:
             logger.warning(
                 "Automatic developer ID assignment failed; keeping Ditto IDs",
