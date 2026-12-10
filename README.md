@@ -109,6 +109,23 @@ Custom IDs, library-component items, and items outside the scanned Figma nodes
 are reported under `skipped`. Run this before developers adopt the old keys,
 because renamed IDs change the keys exported by `ditto pull`.
 
+## Backfill missing translations
+
+To recover after an outage, queue every text item in a project that lacks a
+translation for any target locale. It uses the same bearer key as developer ID
+assignment and requires the queue:
+
+```bash
+curl -X POST https://<host>/translations/backfill \
+  -H "Authorization: Bearer $DEVELOPER_ID_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"projectId":"ditto-translation-test","dryRun":true}'
+```
+
+`missing` lists the items that would be queued; repeat without `dryRun` to
+queue them. Items linked to library components are listed under
+`skippedComponents` and left alone.
+
 ## Docker
 
 Build the production image locally:
