@@ -5,7 +5,11 @@ Provide a Ditto webhook service that translates changed text through the configu
 ## Requirements
 
 ### Requirement: Ditto webhook event intake
-The system SHALL expose an HTTP endpoint for Ditto text change webhook events and SHALL support both base text and variant text change payloads.
+The system SHALL expose an HTTP endpoint for Ditto text item webhook events and SHALL support text item creation, base text change, and variant text change payloads.
+
+#### Scenario: Text item creation payload is accepted
+- **WHEN** Ditto sends a `TextItem_Created` event with `projectId`, `textItemId`, and `text`
+- **THEN** the system treats `text` as the source text for the configured base locale
 
 #### Scenario: Base text change payload is accepted
 - **WHEN** Ditto sends a `TextItem_Base_Text_Changed` event with `projectId`, `textItemId`, and `textAfter`
@@ -16,11 +20,11 @@ The system SHALL expose an HTTP endpoint for Ditto text change webhook events an
 - **THEN** the system maps `variantId` to the changed source locale and treats `variantTextAfter` as the changed source text
 
 #### Scenario: Unsupported webhook event is skipped
-- **WHEN** Ditto sends a webhook event type outside the supported text change events
-- **THEN** the system marks the event as skipped without requiring text-change payload fields
+- **WHEN** Ditto sends a webhook event type outside the supported text item events
+- **THEN** the system marks the event as skipped without requiring text item payload fields
 
 #### Scenario: Malformed supported webhook event is skipped
-- **WHEN** Ditto sends a supported text change event with malformed JSON or missing required text-change fields
+- **WHEN** Ditto sends a supported text item event with malformed JSON or missing required text item fields
 - **THEN** the system marks the event as skipped without translating or updating Ditto
 
 ### Requirement: Source locale preservation
@@ -61,6 +65,10 @@ The system SHALL update target locales through the Ditto Text Items API using co
 #### Scenario: Variant locale target includes variant ID
 - **WHEN** the target locale is a configured variant locale
 - **THEN** the system sends a Ditto text item update with that locale's configured variant developer ID
+
+#### Scenario: Ditto API token authorizes update requests
+- **WHEN** a target locale update is sent to Ditto with a configured Ditto API token
+- **THEN** the system sends the configured value verbatim as the `Authorization` header
 
 ### Requirement: Gemini translation provider
 The system SHALL translate text by calling the Gemini API configured by environment variables.
