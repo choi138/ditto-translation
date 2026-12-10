@@ -12,6 +12,7 @@ class WebhookEvent(StrEnum):
 
 class ProcessOutcome(StrEnum):
     PROCESSED = "processed"
+    QUEUED = "queued"
     DUPLICATE = "duplicate"
     SKIPPED = "skipped"
 

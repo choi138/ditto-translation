@@ -1,0 +1,296 @@
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+from app.config import Settings
+from app.ditto import DittoBatchUpdateClient, PermanentDittoApiError
+from app.queue import FlushScheduler, PendingTranslation, TranslationQueueStore
+from app.retry import retry_call
+from app.translator import BatchTranslator
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class FlushResult:
+    project_id: str
+    locked: bool = False
+    translated: int = 0
+    deferred: int = 0
+    dropped: int = 0
+    remaining: int = 0
+
+
+@dataclass(frozen=True)
+class _ChunkOutcome:
+    translated: int = 0
+    deferred: int = 0
+    dropped: int = 0
+
+
+class BatchTranslationWorker:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        store: TranslationQueueStore,
+        scheduler: FlushScheduler,
+        translator: BatchTranslator,
+        ditto_client: DittoBatchUpdateClient,
+        clock: Callable[[], float] = time.monotonic,
+        sleep_func: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._settings = settings
+        self._store = store
+        self._scheduler = scheduler
+        self._translator = translator
+        self._ditto_client = ditto_client
+        self._clock = clock
+        self._sleep = sleep_func
+
+    def flush(self, project_id: str) -> FlushResult:
+        token = self._store.acquire_flush_lock(
+            project_id, ttl_seconds=self._settings.flush_lock_seconds
+        )
+        if token is None:
+            # The running flush cannot see this request, so retry later instead of dropping it.
+            self._scheduler.schedule(
+                project_id, delay_seconds=self._settings.flush_retry_delay_seconds
+            )
+            logger.info(
+                "Rescheduled flush because another flush holds the lock",
+                extra={"project_id": project_id},
+            )
+            return FlushResult(project_id=project_id, locked=True)
+
+        totals = _ChunkOutcome()
+        started_at = self._clock()
+        try:
+            self._store.clear_flush_scheduled(project_id)
+            items = self._store.pending(project_id)[: self._settings.flush_max_items]
+            for chunk in _chunks(items, self._settings.translation_batch_size):
+                if self._clock() - started_at > self._settings.flush_time_budget_seconds:
+                    break
+                outcome = self._process_chunk(project_id, chunk)
+                totals = _ChunkOutcome(
+                    translated=totals.translated + outcome.translated,
+                    deferred=totals.deferred + outcome.deferred,
+                    dropped=totals.dropped + outcome.dropped,
+                )
+        finally:
+            self._store.release_flush_lock(project_id, token)
+
+        remaining = len(self._store.pending(project_id))
+        if remaining:
+            delay = (
+                self._settings.flush_retry_delay_seconds
+                if totals.deferred
+                else self._settings.flush_debounce_seconds
+            )
+            schedule_flush(
+                store=self._store,
+                scheduler=self._scheduler,
+                project_id=project_id,
+                delay_seconds=delay,
+                ttl_seconds=self._settings.flush_schedule_ttl_seconds,
+            )
+
+        logger.info(
+            "Flushed queued Ditto translations",
+            extra={
+                "project_id": project_id,
+                "translated_count": totals.translated,
+                "deferred_count": totals.deferred,
+                "dropped_count": totals.dropped,
+                "remaining_count": remaining,
+                "duration_ms": round((self._clock() - started_at) * 1000, 2),
+            },
+        )
+        return FlushResult(
+            project_id=project_id,
+            translated=totals.translated,
+            deferred=totals.deferred,
+            dropped=totals.dropped,
+            remaining=remaining,
+        )
+
+    def _process_chunk(
+        self,
+        project_id: str,
+        chunk: Sequence[PendingTranslation],
+    ) -> _ChunkOutcome:
+        source_locale = self._settings.base_locale
+        target_locales = tuple(
+            locale for locale in self._settings.supported_locales if locale != source_locale
+        )
+        texts = {item.developer_id: item.text for item in chunk}
+        try:
+            translations = retry_call(
+                lambda: self._translator.translate_batch(
+                    source_locale=source_locale,
+                    target_locales=target_locales,
+                    texts=texts,
+                ),
+                attempts=self._settings.translation_retry_attempts,
+                initial_delay_seconds=self._settings.translation_retry_initial_delay_seconds,
+                backoff_multiplier=self._settings.retry_backoff_multiplier,
+                max_delay_seconds=self._settings.retry_max_delay_seconds,
+                sleep_func=self._sleep,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Batch translation failed; deferring items",
+                extra={
+                    "project_id": project_id,
+                    "item_count": len(chunk),
+                    "error_type": exc.__class__.__name__,
+                },
+            )
+            return self._defer(project_id, chunk)
+
+        ready = [item for item in chunk if item.developer_id in translations]
+        missing = [item for item in chunk if item.developer_id not in translations]
+        outcome = self._defer(project_id, missing)
+
+        writes: list[tuple[str | None, list[tuple[str, str]]]] = []
+        source_variant_id = self._settings.variant_id_for_locale(source_locale)
+        if source_variant_id is not None:
+            writes.append((source_variant_id, [(item.developer_id, item.text) for item in ready]))
+        for locale in target_locales:
+            variant_id = self._settings.variant_id_for_locale(locale)
+            if variant_id is None:
+                continue
+            writes.append(
+                (
+                    variant_id,
+                    [
+                        (item.developer_id, translations[item.developer_id][locale])
+                        for item in ready
+                    ],
+                )
+            )
+
+        transient_ids: set[str] = set()
+        permanent_ids: set[str] = set()
+        for variant_id, updates in writes:
+            remaining_updates = [
+                update for update in updates if update[0] not in transient_ids | permanent_ids
+            ]
+            if not remaining_updates:
+                continue
+            failed_transient, failed_permanent = self._write(
+                project_id, variant_id, remaining_updates
+            )
+            transient_ids |= failed_transient
+            permanent_ids |= failed_permanent
+
+        translated = 0
+        dropped = outcome.dropped
+        retry_items: list[PendingTranslation] = []
+        for item in ready:
+            if item.developer_id in permanent_ids:
+                logger.error(
+                    "Dropping queued translation after a permanent Ditto API failure",
+                    extra={"project_id": project_id, "developer_id": item.developer_id},
+                )
+                self._store.complete(project_id, item)
+                dropped += 1
+            elif item.developer_id in transient_ids:
+                retry_items.append(item)
+            elif self._store.complete(project_id, item):
+                translated += 1
+        retried = self._defer(project_id, retry_items)
+        return _ChunkOutcome(
+            translated=translated,
+            deferred=outcome.deferred + retried.deferred,
+            dropped=dropped + retried.dropped,
+        )
+
+    def _write(
+        self,
+        project_id: str,
+        variant_id: str | None,
+        updates: Sequence[tuple[str, str]],
+    ) -> tuple[set[str], set[str]]:
+        try:
+            self._update_with_retry(project_id, variant_id, updates)
+            return set(), set()
+        except PermanentDittoApiError:
+            pass
+        except Exception:
+            return {developer_id for developer_id, _ in updates}, set()
+
+        transient_ids: set[str] = set()
+        permanent_ids: set[str] = set()
+        for update in updates:
+            try:
+                self._update_with_retry(project_id, variant_id, [update])
+            except PermanentDittoApiError:
+                permanent_ids.add(update[0])
+            except Exception:
+                transient_ids.add(update[0])
+        return transient_ids, permanent_ids
+
+    def _update_with_retry(
+        self,
+        project_id: str,
+        variant_id: str | None,
+        updates: Sequence[tuple[str, str]],
+    ) -> None:
+        retry_call(
+            lambda: self._ditto_client.update_text_items(
+                project_id=project_id,
+                variant_id=variant_id,
+                updates=updates,
+            ),
+            attempts=self._settings.ditto_retry_attempts,
+            initial_delay_seconds=self._settings.ditto_retry_initial_delay_seconds,
+            backoff_multiplier=self._settings.retry_backoff_multiplier,
+            max_delay_seconds=self._settings.retry_max_delay_seconds,
+            sleep_func=self._sleep,
+            non_retryable_exceptions=(PermanentDittoApiError,),
+        )
+
+    def _defer(self, project_id: str, items: Sequence[PendingTranslation]) -> _ChunkOutcome:
+        deferred = 0
+        dropped = 0
+        for item in items:
+            if item.attempts + 1 >= self._settings.pending_max_attempts:
+                logger.error(
+                    "Dropping queued translation after repeated failures",
+                    extra={
+                        "project_id": project_id,
+                        "developer_id": item.developer_id,
+                        "attempts": item.attempts + 1,
+                    },
+                )
+                self._store.complete(project_id, item)
+                dropped += 1
+            elif self._store.retry_later(project_id, item):
+                deferred += 1
+        return _ChunkOutcome(deferred=deferred, dropped=dropped)
+
+
+def schedule_flush(
+    *,
+    store: TranslationQueueStore,
+    scheduler: FlushScheduler,
+    project_id: str,
+    delay_seconds: int,
+    ttl_seconds: int,
+) -> bool:
+    if not store.mark_flush_scheduled(project_id, ttl_seconds=ttl_seconds):
+        return False
+    try:
+        scheduler.schedule(project_id, delay_seconds=delay_seconds)
+    except Exception:
+        store.clear_flush_scheduled(project_id)
+        raise
+    return True
+
+
+def _chunks(items: Sequence[PendingTranslation], size: int) -> list[Sequence[PendingTranslation]]:
+    return [items[start : start + size] for start in range(0, len(items), max(1, size))]

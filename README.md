@@ -52,6 +52,31 @@ Health check:
 GET /health
 ```
 
+## Queued batch translation
+
+When a screen's worth of text items is created at once, translating each
+webhook inline means one Gemini call and several Ditto writes per item. With the
+queue configured, the webhook only records the latest base text in Upstash Redis
+and returns `queued`; a delayed QStash message then calls `POST /jobs/translate`,
+which translates the project's queued items in batches and writes each locale
+with one Ditto request per batch.
+
+The queue turns on only when all of these are set (the Vercel Upstash
+integrations provide the first six; set `PUBLIC_BASE_URL` yourself):
+
+- `KV_REST_API_URL`, `KV_REST_API_TOKEN` (Upstash Redis)
+- `QSTASH_URL`, `QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY`,
+  `QSTASH_NEXT_SIGNING_KEY` (Upstash QStash)
+- `PUBLIC_BASE_URL`: the public origin QStash calls back, for example
+  `https://ditto.choi138.com`
+
+Without them the service keeps translating each webhook synchronously, so
+removing `PUBLIC_BASE_URL` and redeploying is the rollback switch. Tuning knobs:
+`TRANSLATION_BATCH_SIZE` (default 40 items per Gemini call),
+`FLUSH_MAX_ITEMS` (100 per flush), `FLUSH_DEBOUNCE_SECONDS` (5),
+`FLUSH_RETRY_DELAY_SECONDS` (30), `FLUSH_TIME_BUDGET_SECONDS` (200, below the
+300-second Vercel limit), and `PENDING_MAX_ATTEMPTS` (5).
+
 ## Contextual Developer IDs
 
 Ditto generates Developer IDs from the base text (`tonghab-gwanri-2`). After a
