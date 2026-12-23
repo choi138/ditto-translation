@@ -1,0 +1,29 @@
+from __future__ import annotations
+
+import re
+
+from app.config import Settings
+
+_NON_COPY = re.compile(r"\{\{.*?\}\}|\{[^{}]*\}|<[^<>]*>|%\w")
+_SCRIPT_LOCALES = (
+    ("ko", re.compile(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]")),
+    ("ja", re.compile(r"[\u3040-\u30ff]")),
+    ("en", re.compile(r"[A-Za-z]")),
+)
+
+
+def detect_base_text_locale(text: str, settings: Settings) -> str:
+    copy = _NON_COPY.sub(" ", text)
+    for locale, script in _SCRIPT_LOCALES:
+        if script.search(copy):
+            return locale if locale in settings.supported_locales else settings.base_locale
+    return settings.base_locale
+
+
+def target_locales_for(source_locale: str, settings: Settings) -> tuple[str, ...]:
+    # A base text in another language says nothing about the base-locale copy, so that copy stays.
+    return tuple(
+        locale
+        for locale in settings.supported_locales
+        if locale not in {source_locale, settings.base_locale}
+    )

@@ -25,6 +25,7 @@ from app.security import (
     event_key_from_request,
     verify_ditto_signature,
 )
+from app.source_locale import detect_base_text_locale, target_locales_for
 from app.store import TranslationStore
 from app.translator import Translator
 
@@ -233,11 +234,7 @@ class DittoTranslationService:
                     source_locale=change.source_locale,
                 )
 
-            target_locales = tuple(
-                locale
-                for locale in self._settings.supported_locales
-                if locale != change.source_locale
-            )
+            target_locales = target_locales_for(change.source_locale, self._settings)
 
             translation_started_at = time.perf_counter()
             translations = self._translate_with_retry(change, target_locales)
@@ -391,20 +388,22 @@ class DittoTranslationService:
             raise WebhookPayloadError("Ditto webhook data must be an object")
 
         if event == WebhookEvent.TEXT_ITEM_CREATED:
+            source_text = _required_string(data, "text")
             return SourceChange(
                 project_id=_required_string(data, "projectId"),
                 developer_id=_required_string(data, "textItemId"),
-                source_locale=self._settings.base_locale,
-                source_text=_required_string(data, "text"),
+                source_locale=detect_base_text_locale(source_text, self._settings),
+                source_text=source_text,
                 source_variant_id=None,
             )
 
         if event == WebhookEvent.BASE_TEXT_CHANGED:
+            source_text = _required_string(data, "textAfter")
             return SourceChange(
                 project_id=_required_string(data, "projectId"),
                 developer_id=_required_string(data, "textItemId"),
-                source_locale=self._settings.base_locale,
-                source_text=_required_string(data, "textAfter"),
+                source_locale=detect_base_text_locale(source_text, self._settings),
+                source_text=source_text,
                 source_variant_id=None,
             )
 

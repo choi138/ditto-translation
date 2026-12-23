@@ -229,6 +229,24 @@ def test_flush_translates_in_batches_and_writes_each_locale_once_per_batch(
     assert store.locks == {}
 
 
+def test_flush_keeps_the_korean_variant_for_english_base_text(settings: Settings) -> None:
+    store, scheduler = InMemoryQueueStore(), FakeScheduler()
+    seed(store, ("a", "가"), ("b", "Get started"), ("c", "다"))
+    worker, translator, ditto = make_worker(settings, store, scheduler)
+
+    result = worker.flush(PROJECT)
+
+    assert result == FlushResult(project_id=PROJECT, translated=3)
+    assert translator.calls == [{"a": "가", "c": "다"}, {"b": "Get started"}]
+    assert ditto.writes == [
+        ("ko", [("a", "가"), ("c", "다")]),
+        ("en", [("a", "가 [en]"), ("c", "다 [en]")]),
+        ("ja", [("a", "가 [ja]"), ("c", "다 [ja]")]),
+        ("en", [("b", "Get started")]),
+        ("ja", [("b", "Get started [ja]")]),
+    ]
+
+
 def test_text_changed_during_flush_stays_queued(settings: Settings) -> None:
     store, scheduler = InMemoryQueueStore(), FakeScheduler()
     seed(store, ("a", "가"))

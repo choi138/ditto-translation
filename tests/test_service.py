@@ -165,6 +165,32 @@ def test_text_item_creation_updates_ko_variant_and_translated_targets(
     ]
 
 
+@pytest.mark.parametrize("payload_factory", ["base", "created"])
+def test_english_base_text_keeps_the_korean_variant(
+    service: DittoTranslationService,
+    fakes: tuple[FakeTranslator, FakeDittoClient],
+    signing_key: str,
+    payload_factory: str,
+) -> None:
+    translator, ditto = fakes
+    payload = (
+        base_payload(text_after="Get started")
+        if payload_factory == "base"
+        else created_payload(text="Get started")
+    )
+
+    result = process(service, payload, signing_key, f"req-english-{payload_factory}")
+
+    assert result.outcome == ProcessOutcome.PROCESSED
+    assert result.source_locale == "en"
+    assert result.updated_locales == ("en", "ja")
+    assert translator.calls == [("en", ("ja",), "Get started")]
+    assert [(update.locale, update.variant_id, update.text) for update in ditto.updates] == [
+        ("en", "en", "Get started"),
+        ("ja", "ja", "Get started [ja]"),
+    ]
+
+
 def test_processed_event_logs_stage_durations(
     service: DittoTranslationService,
     signing_key: str,
@@ -823,12 +849,12 @@ def test_unsigned_webhooks_can_be_explicitly_allowed_for_local_development(
         translator=translator,
         ditto_client=ditto,
     )
-    raw_body = json.dumps(base_payload(text_after="local"), separators=(",", ":")).encode()
+    raw_body = json.dumps(base_payload(text_after="로컬"), separators=(",", ":")).encode()
 
     result = service.process_webhook(raw_body, {})
 
     assert result.outcome == ProcessOutcome.PROCESSED
-    assert translator.calls == [("ko", ("en", "ja"), "local")]
+    assert translator.calls == [("ko", ("en", "ja"), "로컬")]
 
 
 def test_unknown_variant_is_skipped(

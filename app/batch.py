@@ -10,6 +10,7 @@ from app.config import Settings
 from app.ditto import DittoBatchUpdateClient, PermanentDittoApiError
 from app.queue import FlushScheduler, PendingTranslation, TranslationQueueStore
 from app.retry import retry_call
+from app.source_locale import detect_base_text_locale, target_locales_for
 from app.translator import BatchTranslator
 
 logger = logging.getLogger(__name__)
@@ -79,10 +80,10 @@ class BatchTranslationWorker:
         try:
             self._store.clear_flush_scheduled(project_id)
             items = self._store.pending(project_id)[: self._settings.flush_max_items]
-            for chunk in _chunks(items, self._settings.translation_batch_size):
+            for source_locale, chunk in self._locale_chunks(items):
                 if self._clock() - started_at > self._settings.flush_time_budget_seconds:
                     break
-                outcome = self._process_chunk(project_id, chunk)
+                outcome = self._process_chunk(project_id, source_locale, chunk)
                 totals = _ChunkOutcome(
                     translated=totals.translated + outcome.translated,
                     deferred=totals.deferred + outcome.deferred,
@@ -134,15 +135,27 @@ class BatchTranslationWorker:
             remaining=remaining,
         )
 
+    def _locale_chunks(
+        self,
+        items: Sequence[PendingTranslation],
+    ) -> list[tuple[str, Sequence[PendingTranslation]]]:
+        by_locale: dict[str, list[PendingTranslation]] = {}
+        for item in items:
+            source_locale = detect_base_text_locale(item.text, self._settings)
+            by_locale.setdefault(source_locale, []).append(item)
+        return [
+            (source_locale, chunk)
+            for source_locale, group in by_locale.items()
+            for chunk in _chunks(group, self._settings.translation_batch_size)
+        ]
+
     def _process_chunk(
         self,
         project_id: str,
+        source_locale: str,
         chunk: Sequence[PendingTranslation],
     ) -> _ChunkOutcome:
-        source_locale = self._settings.base_locale
-        target_locales = tuple(
-            locale for locale in self._settings.supported_locales if locale != source_locale
-        )
+        target_locales = target_locales_for(source_locale, self._settings)
         texts = {item.developer_id: item.text for item in chunk}
         try:
             translations = retry_call(
