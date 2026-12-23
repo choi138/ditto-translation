@@ -6,6 +6,9 @@ Python FastAPI service for translating Ditto text changes through the Gemini API
 
 - Created or changed `ko` base text updates `en` and `ja`, and syncs the `ko`
   variant when one is configured.
+- Base text written in another configured language is treated as that language:
+  English base text syncs the `en` variant and updates `ja`, and the `ko`
+  variant keeps its current copy. Text without letters counts as `ko`.
 - Edits to an `en`, `ja`, or `ko` variant stay in that variant and are not
   translated into other locales.
 - The base text is never overwritten.
