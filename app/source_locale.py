@@ -4,10 +4,10 @@ import re
 
 from app.config import Settings
 
-_NON_COPY = re.compile(r"\{\{.*?\}\}|\{[^{}]*\}|<[^<>]*>|%\w")
+_NON_COPY = re.compile(r"\{\{.*?\}\}|\{[^{}]*\}|</?[A-Za-z][^<>]*>|%\w")
 _SCRIPT_LOCALES = (
     ("ko", re.compile(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]")),
-    ("ja", re.compile(r"[\u3040-\u30ff]")),
+    ("ja", re.compile(r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff]")),
     ("en", re.compile(r"[A-Za-z]")),
 )
 
