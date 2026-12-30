@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 import time
 from pathlib import Path
@@ -9,6 +10,7 @@ import pytest
 from app.batch import BatchTranslationWorker, FlushResult
 from app.config import Settings
 from app.ditto import DittoTextItem
+from app.records import fingerprint
 from tests.queue_fakes import (
     FakeBatchDittoClient,
     FakeBatchTranslator,
@@ -85,9 +87,9 @@ def test_machine_translations_are_written_as_waiting_for_review(settings: Settin
     flusher.flush(a="저장")
 
     assert flusher.ditto.writes == [
-        ("ko", [("a", "저장")]),
         ("en", [("a", "저장 [en]")]),
         ("ja", [("a", "저장 [ja]")]),
+        ("ko", [("a", "저장")]),
     ]
     assert flusher.ditto.status_writes == [("en", "REVIEW", ["a"]), ("ja", "REVIEW", ["a"])]
 
@@ -204,9 +206,9 @@ def test_mixed_batch_writes_only_the_unprotected_variants(settings: Settings) ->
     assert result == FlushResult(project_id=PROJECT, translated=3)
     assert flusher.translator.calls == [{"a": "저장하기", "b": "취소하기"}]
     assert flusher.ditto.writes == [
-        ("ko", [("a", "저장하기"), ("b", "취소하기"), ("c", "창 닫기")]),
         ("en", [("b", "취소하기 [en]")]),
         ("ja", [("a", "저장하기 [ja]"), ("b", "취소하기 [ja]")]),
+        ("ko", [("a", "저장하기"), ("b", "취소하기"), ("c", "창 닫기")]),
     ]
     assert flusher.ditto.status_writes == [
         ("en", "WIP", ["a", "c"]),
@@ -320,7 +322,7 @@ def test_flush_logs_counts_of_kept_variants_without_text(
         record.getMessage()
         for record in caplog.records
         if record.getMessage().startswith("Kept reviewed Ditto variants")
-    ] == ["Kept reviewed Ditto variants project=app protected=3 marked_outdated=2"]
+    ] == ["Kept reviewed Ditto variants project=app protected=3 marked_outdated=2 revised=0"]
     assert not any(text in caplog.text for text in ("Save", "Close", "閉じる", "저장"))
 
 
@@ -339,3 +341,154 @@ def test_flush_counts_kept_variants_when_the_translation_fails(
 
     assert result.deferred == 1
     assert "project=app protected=1 marked_outdated=1" in caplog.text
+
+
+def edit(flusher: Flusher, developer_id: str, variant_id: str, text: str) -> None:
+    [item] = [item for item in flusher.ditto.items if item.developer_id == developer_id]
+    item.variant_texts[variant_id] = text
+
+
+def test_text_a_person_edited_is_revised_without_a_status_change(settings: Settings) -> None:
+    flusher = Flusher(settings, text_item("a"))
+    flusher.flush(a="저장")
+    edit(flusher, "a", "en", "Keep it")
+
+    flusher.flush(a="저장하기")
+
+    [context] = flusher.translator.contexts[-1].values()
+    assert context.reviewed == {"en": "Keep it"}
+    assert context.reviewed_source == "저장"
+    assert flusher.variant("a", "en") == ("저장하기 [en]", "REVIEW")
+
+
+def test_machine_text_is_translated_from_scratch(settings: Settings) -> None:
+    flusher = Flusher(settings, text_item("a"))
+    flusher.flush(a="저장")
+
+    flusher.flush(a="저장하기")
+
+    [context] = flusher.translator.contexts[-1].values()
+    assert context.reviewed == {}
+
+
+def test_revised_text_stays_the_reference_for_later_changes(settings: Settings) -> None:
+    flusher = Flusher(settings, text_item("a"))
+    flusher.flush(a="저장")
+    edit(flusher, "a", "en", "Keep it")
+    flusher.translator.outputs = {"a": {"en": "Keep it now"}}
+    flusher.flush(a="저장하기")
+
+    flusher.flush(a="임시 저장하기")
+
+    [context] = flusher.translator.contexts[-1].values()
+    assert context.reviewed == {"en": "Keep it now"}
+    assert context.reviewed_source == "저장하기"
+
+
+def test_text_without_a_record_is_treated_as_edited(settings: Settings) -> None:
+    flusher = Flusher(settings, text_item("a", ko=("저장", None), en=("Keep it", "NONE")))
+
+    flusher.flush(a="저장하기")
+
+    [context] = flusher.translator.contexts[-1].values()
+    assert context.reviewed == {"en": "Keep it"}
+
+
+def test_edited_text_is_kept_when_the_source_is_unchanged(settings: Settings) -> None:
+    flusher = Flusher(settings, text_item("a", ko=("저장", None), en=("Keep it", "NONE")))
+
+    flusher.flush(a="저장")
+
+    assert flusher.variant("a", "en") == ("Keep it", "NONE")
+    assert flusher.variant("a", "ja") == ("저장 [ja]", "REVIEW")
+
+
+def test_source_change_is_found_when_the_source_variant_was_edited_too(settings: Settings) -> None:
+    flusher = Flusher(settings, text_item("a"))
+    flusher.flush(a="저장")
+    edit(flusher, "a", "en", "Keep it")
+    edit(flusher, "a", "ko", "저장하기")
+
+    flusher.flush(a="저장하기")
+
+    [context] = flusher.translator.contexts[-1].values()
+    assert context.reviewed == {"en": "Keep it"}
+    assert context.reviewed_source is None
+
+
+@pytest.mark.parametrize("source_variant", ["{{name}} 저장", ""])
+def test_recorded_source_outranks_the_source_variant(
+    settings: Settings, source_variant: str
+) -> None:
+    flusher = Flusher(
+        settings,
+        text_item("a", ko=(source_variant, None), en=("Keep it", "FINAL")),
+        text_item("b", ko=(source_variant, None), en=("Leave", "NONE")),
+    )
+    flusher.store.sources = {PROJECT: {"a": fingerprint("저장"), "b": fingerprint("취소")}}
+
+    flusher.flush(a="저장", b="취소")
+
+    assert flusher.variant("a", "en") == ("Keep it", "FINAL")
+    assert flusher.variant("b", "en") == ("Leave", "NONE")
+
+
+def test_untranslated_korean_text_is_not_a_reference(settings: Settings) -> None:
+    flusher = Flusher(settings, text_item("a", ko=("저장", None), en=("저장", "NONE")))
+
+    flusher.flush(a="저장하기")
+
+    [context] = flusher.translator.contexts[-1].values()
+    assert context.reviewed == {}
+
+
+def test_records_follow_an_item_through_a_rename(settings: Settings) -> None:
+    item = dataclasses.replace(text_item("a"), internal_id="internal-1")
+    flusher = Flusher(settings, item)
+    flusher.flush(a="저장")
+    flusher.ditto.items = [dataclasses.replace(flusher.ditto.items[0], developer_id="app.save")]
+
+    flusher.flush(**{"app.save": "저장하기"})
+
+    [context] = flusher.translator.contexts[-1].values()
+    assert context.reviewed == {}
+
+
+def test_source_is_synced_only_after_every_translation(settings: Settings) -> None:
+    flusher = Flusher(settings, text_item("a", ko=("저장", None), en=("Keep it", "NONE")))
+    flusher.ditto.unavailable = {("ja", "REVIEW")}
+
+    result = flusher.flush(a="저장하기")
+
+    assert (result.deferred, result.translated) == (1, 0)
+    assert flusher.variant("a", "ko") == ("저장", None)
+    assert flusher.store.sources == {PROJECT: {}}
+
+    flusher.ditto.unavailable = set()
+    assert flusher.flush().translated == 1
+    assert flusher.variant("a", "ko") == ("저장하기", None)
+    assert flusher.store.sources == {PROJECT: {"a": fingerprint("저장하기")}}
+
+
+def test_partly_written_machine_text_is_not_mistaken_for_an_edit(settings: Settings) -> None:
+    flusher = Flusher(settings, text_item("a"))
+    flusher.ditto.unavailable = {("ja", "REVIEW")}
+    flusher.flush(a="저장")
+    flusher.ditto.unavailable = set()
+
+    flusher.flush()
+
+    [context] = flusher.translator.contexts[-1].values()
+    assert context.reviewed == {}
+
+
+def test_flush_logs_how_many_texts_were_revised(
+    settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    flusher = Flusher(settings, text_item("a", ko=("저장", None), en=("Keep it", "NONE")))
+
+    with caplog.at_level(logging.INFO):
+        flusher.flush(a="저장하기")
+
+    assert "project=app protected=0 marked_outdated=0 revised=1" in caplog.text
+    assert "Keep it" not in caplog.text

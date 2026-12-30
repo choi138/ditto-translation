@@ -17,6 +17,10 @@ class InMemoryQueueStore:
     locks: dict[str, str] = field(default_factory=dict)
     fail_enqueue: bool = False
     on_complete: Callable[[str, PendingTranslation], None] | None = None
+    machine: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
+    sources: dict[str, dict[str, str]] = field(default_factory=dict)
+    baseline: bool = False
+    schedule: str | None = None
 
     def claim_event(self, event_key: str, *, ttl_seconds: int) -> bool:
         if event_key in self.events:
@@ -31,6 +35,12 @@ class InMemoryQueueStore:
         if self.fail_enqueue:
             raise RuntimeError("redis unavailable")
         self.pending_items.setdefault(project_id, {})[developer_id] = encode_pending(text, 0)
+
+    def enqueue_if_absent(self, project_id: str, developer_id: str, text: str) -> bool:
+        if developer_id in self.pending_items.get(project_id, {}):
+            return False
+        self.enqueue(project_id, developer_id, text)
+        return True
 
     def pending(self, project_id: str) -> list[PendingTranslation]:
         items = (
@@ -84,6 +94,51 @@ class InMemoryQueueStore:
         if self.locks.get(project_id) == token:
             del self.locks[project_id]
 
+    def machine_fingerprints(
+        self, project_id: str, item_keys: Sequence[str], locales: Sequence[str]
+    ) -> dict[str, dict[str, str]]:
+        return {
+            key: {
+                locale: value
+                for locale, value in self.machine.get((project_id, key), {}).items()
+                if locale in locales
+            }
+            for key in item_keys
+        }
+
+    def save_machine_fingerprints(
+        self, project_id: str, fingerprints: Mapping[str, Mapping[str, str | None]]
+    ) -> None:
+        for key, by_locale in fingerprints.items():
+            stored = self.machine.setdefault((project_id, key), {})
+            for locale, value in by_locale.items():
+                stored.pop(locale, None)
+                if value is not None:
+                    stored[locale] = value
+
+    def source_fingerprints(self, project_id: str, item_keys: Sequence[str]) -> dict[str, str]:
+        known = self.sources.get(project_id, {})
+        return {key: known[key] for key in item_keys if key in known}
+
+    def save_source_fingerprints(self, project_id: str, fingerprints: Mapping[str, str]) -> None:
+        self.sources.setdefault(project_id, {}).update(fingerprints)
+
+    def add_source_fingerprints(self, project_id: str, fingerprints: Mapping[str, str]) -> None:
+        for key, value in fingerprints.items():
+            self.sources.setdefault(project_id, {}).setdefault(key, value)
+
+    def has_source_baseline(self) -> bool:
+        return self.baseline
+
+    def mark_source_baseline(self) -> None:
+        self.baseline = True
+
+    def installed_schedule(self) -> str | None:
+        return self.schedule
+
+    def save_installed_schedule(self, description: str, *, ttl_seconds: int) -> None:
+        self.schedule = description
+
 
 @dataclass
 class FakeScheduler:
@@ -99,6 +154,7 @@ class FakeBatchTranslator:
     contexts: list[dict[str, ItemContext]] = field(default_factory=list)
     failures_remaining: int = 0
     omit_ids: set[str] = field(default_factory=set)
+    outputs: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def translate_batch(
         self,
@@ -115,6 +171,7 @@ class FakeBatchTranslator:
             raise RuntimeError("429 RESOURCE_EXHAUSTED")
         return {
             item_id: {locale: f"{text} [{locale}]" for locale in target_locales}
+            | self.outputs.get(item_id, {})
             for item_id, text in texts.items()
             if item_id not in self.omit_ids
         }

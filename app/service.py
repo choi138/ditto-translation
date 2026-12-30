@@ -8,7 +8,7 @@ from typing import Any
 
 from app.batch import schedule_flush
 from app.config import Settings
-from app.ditto import DittoUpdateClient, PermanentDittoApiError
+from app.ditto import DittoTextItem, DittoUpdateClient, PermanentDittoApiError
 from app.models import (
     EventInProgressError,
     EventStart,
@@ -19,6 +19,7 @@ from app.models import (
     WebhookPayloadError,
 )
 from app.queue import FlushScheduler, TranslationQueueStore
+from app.records import fingerprint
 from app.retry import retry_call
 from app.review import (
     MACHINE_TRANSLATED_STATUS,
@@ -33,7 +34,7 @@ from app.security import (
 )
 from app.source_locale import detect_base_text_locale, target_locales_for
 from app.store import TranslationStore
-from app.translator import Translator
+from app.translator import ItemContext, Translator
 
 logger = logging.getLogger(__name__)
 
@@ -241,7 +242,8 @@ class DittoTranslationService:
                 )
 
             target_locales = target_locales_for(change.source_locale, self._settings)
-            reviewed = self._read_reviewed_variants(change, target_locales)
+            text_item = self._read_text_item(change)
+            reviewed = self._reviewed_variants(change, text_item, target_locales)
             open_locales = tuple(
                 locale for locale in target_locales if locale not in reviewed.texts
             )
@@ -250,11 +252,15 @@ class DittoTranslationService:
             self._mark_outdated_variants(change, reviewed.outdated_locales)
 
             translation_started_at = time.perf_counter()
-            translations = self._translate_with_retry(change, open_locales) if open_locales else {}
+            translations = (
+                self._translate_with_retry(change, open_locales, reviewed) if open_locales else {}
+            )
             translation_duration_ms = _duration_ms(translation_started_at)
 
             ditto_update_started_at = time.perf_counter()
-            updated_locales = self._update_ditto_targets(change, translations, open_locales)
+            updated_locales = self._update_ditto_targets(
+                change, translations, open_locales, text_item, reviewed
+            )
             ditto_update_duration_ms = _duration_ms(ditto_update_started_at)
 
             self._store.finish_event(event_key, status="succeeded")
@@ -309,11 +315,7 @@ class DittoTranslationService:
             )
             raise
 
-    def _read_reviewed_variants(
-        self,
-        change: SourceChange,
-        target_locales: tuple[str, ...],
-    ) -> ReviewedVariants:
+    def _read_text_item(self, change: SourceChange) -> DittoTextItem | None:
         items = retry_call(
             lambda: self._ditto_client.list_project_text_items(
                 project_id=change.project_id,
@@ -324,24 +326,45 @@ class DittoTranslationService:
             backoff_multiplier=self._settings.retry_backoff_multiplier,
             max_delay_seconds=self._settings.retry_max_delay_seconds,
         )
+        return next((item for item in items if item.developer_id == change.developer_id), None)
+
+    def _reviewed_variants(
+        self,
+        change: SourceChange,
+        text_item: DittoTextItem | None,
+        target_locales: tuple[str, ...],
+    ) -> ReviewedVariants:
+        if text_item is None:
+            return ReviewedVariants()
+        machine = self._store.machine_fingerprints(
+            change.project_id, [text_item.record_key], target_locales
+        )
         return find_reviewed_variants(
-            next((item for item in items if item.developer_id == change.developer_id), None),
+            text_item,
             source_locale=change.source_locale,
             source_text=change.source_text,
             target_locales=target_locales,
             settings=self._settings,
+            machine_fingerprints=machine.get(text_item.record_key),
+            source_fingerprint=self._store.source_fingerprints(
+                change.project_id, [text_item.record_key]
+            ).get(text_item.record_key),
         )
 
     def _translate_with_retry(
         self,
         change: SourceChange,
         target_locales: tuple[str, ...],
+        reviewed: ReviewedVariants,
     ) -> dict[str, str]:
         return retry_call(
             lambda: self._translator.translate(
                 source_locale=change.source_locale,
                 target_locales=target_locales,
                 text=change.source_text,
+                context=ItemContext(
+                    reviewed=reviewed.references, reviewed_source=reviewed.previous_source
+                ),
             ),
             attempts=self._settings.translation_retry_attempts,
             initial_delay_seconds=self._settings.translation_retry_initial_delay_seconds,
@@ -364,18 +387,11 @@ class DittoTranslationService:
         change: SourceChange,
         translations: dict[str, str],
         target_locales: tuple[str, ...],
+        text_item: DittoTextItem | None,
+        reviewed: ReviewedVariants,
     ) -> tuple[str, ...]:
         updated_locales: list[str] = []
-        locale_updates: list[tuple[str, str, str | None, str | None]] = []
-
-        if change.source_variant_id is None:
-            source_variant_id = self._settings.variant_id_for_locale(change.source_locale)
-            if source_variant_id is not None:
-                locale_updates.append(
-                    (change.source_locale, change.source_text, source_variant_id, None)
-                )
-
-        locale_updates.extend(
+        locale_updates: list[tuple[str, str, str | None, str | None]] = [
             (
                 locale,
                 translations[locale],
@@ -383,7 +399,14 @@ class DittoTranslationService:
                 MACHINE_TRANSLATED_STATUS,
             )
             for locale in target_locales
-        )
+        ]
+        # Last, because the source variant tells a redelivery which source the translations
+        # belong to.
+        source_variant_id = self._settings.variant_id_for_locale(change.source_locale)
+        if source_variant_id is not None:
+            locale_updates.append(
+                (change.source_locale, change.source_text, source_variant_id, None)
+            )
 
         for locale, text, variant_id, status in locale_updates:
             self._store.remember_outbound_update(
@@ -407,7 +430,22 @@ class DittoTranslationService:
                     text=text,
                 )
                 raise
-            updated_locales.append(locale)
+            if text_item is not None and locale in target_locales:
+                self._store.save_machine_fingerprints(
+                    change.project_id,
+                    {
+                        text_item.record_key: {
+                            locale: None if locale in reviewed.references else fingerprint(text)
+                        }
+                    },
+                )
+            updated_locales.insert(
+                0 if locale == change.source_locale else len(updated_locales), locale
+            )
+        if text_item is not None:
+            self._store.save_source_fingerprints(
+                change.project_id, {text_item.record_key: fingerprint(change.source_text)}
+            )
         return tuple(updated_locales)
 
     def _update_text_item_with_retry(

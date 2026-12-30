@@ -221,12 +221,12 @@ def test_flush_translates_in_batches_and_writes_each_locale_once_per_batch(
     assert result == FlushResult(project_id=PROJECT, translated=3)
     assert translator.calls == [{"a": "가", "b": "나"}, {"c": "다"}]
     assert ditto.writes == [
-        ("ko", [("a", "가"), ("b", "나")]),
         ("en", [("a", "가 [en]"), ("b", "나 [en]")]),
         ("ja", [("a", "가 [ja]"), ("b", "나 [ja]")]),
-        ("ko", [("c", "다")]),
+        ("ko", [("a", "가"), ("b", "나")]),
         ("en", [("c", "다 [en]")]),
         ("ja", [("c", "다 [ja]")]),
+        ("ko", [("c", "다")]),
     ]
     assert store.pending(PROJECT) == []
     assert scheduler.calls == []
@@ -244,11 +244,11 @@ def test_flush_keeps_the_korean_variant_for_english_base_text(settings: Settings
     assert result == FlushResult(project_id=PROJECT, translated=3)
     assert translator.calls == [{"a": "가", "c": "다"}, {"b": "Get started"}]
     assert ditto.writes == [
-        ("ko", [("a", "가"), ("c", "다")]),
         ("en", [("a", "가 [en]"), ("c", "다 [en]")]),
         ("ja", [("a", "가 [ja]"), ("c", "다 [ja]")]),
-        ("en", [("b", "Get started")]),
+        ("ko", [("a", "가"), ("c", "다")]),
         ("ja", [("b", "Get started [ja]")]),
+        ("en", [("b", "Get started")]),
     ]
 
 
@@ -442,9 +442,34 @@ class FakeRedis:
             removed += int(self.values.pop(key, None) is not None)
         return removed
 
-    def hset(self, key: str, field: str, value: str) -> int:
-        self.hashes.setdefault(key, {})[field] = value
-        return 1
+    def get(self, key: str) -> str | None:
+        return self.values.get(key)
+
+    def exists(self, *keys: str) -> int:
+        return sum(key in self.values for key in keys)
+
+    def hset(
+        self,
+        key: str,
+        field: str | None = None,
+        value: str | None = None,
+        values: dict[str, str] | None = None,
+    ) -> int:
+        fields = values or {str(field): str(value)}
+        self.hashes.setdefault(key, {}).update(fields)
+        return len(fields)
+
+    def hsetnx(self, key: str, field: str, value: str) -> bool:
+        if field in self.hashes.get(key, {}):
+            return False
+        self.hset(key, field, value)
+        return True
+
+    def hmget(self, key: str, *fields: str) -> list[str | None]:
+        return [self.hashes.get(key, {}).get(field) for field in fields]
+
+    def hdel(self, key: str, *fields: str) -> int:
+        return sum(self.hashes.get(key, {}).pop(field, None) is not None for field in fields)
 
     def expire(self, key: str, seconds: int) -> bool:
         return True
@@ -453,6 +478,10 @@ class FakeRedis:
         return dict(self.hashes.get(key, {}))
 
     def eval(self, script: str, keys: list[str], args: list[str]) -> int:
+        if "HSETNX" in script:
+            for field, value in zip(args[::2], args[1::2], strict=True):
+                self.hsetnx(keys[0], field, value)
+            return 1
         if "HEXISTS" in script:
             fields = self.hashes.get(keys[0], {})
             if args[0] not in fields:
@@ -593,6 +622,13 @@ def test_flush_endpoint_runs_the_worker_for_signed_requests(
 ) -> None:
     flushed: list[str] = []
     client = flush_client(monkeypatch, queue_settings, flushed)
+    ensured: list[str] = []
+
+    class FakeSchedule:
+        def ensure(self) -> None:
+            ensured.append("ensured")
+
+    monkeypatch.setattr(main_module, "get_reconcile_schedule", lambda: FakeSchedule())
     body = json.dumps({"projectId": PROJECT}).encode()
     signature = qstash_signature(body, flush_callback_url(queue_settings.public_base_url))
 
@@ -605,6 +641,7 @@ def test_flush_endpoint_runs_the_worker_for_signed_requests(
     assert response.status_code == 200
     assert response.json()["translated"] == 2
     assert flushed == [PROJECT]
+    assert ensured == ["ensured"]
 
 
 @pytest.mark.parametrize("signature", [None, "not-a-jwt"])

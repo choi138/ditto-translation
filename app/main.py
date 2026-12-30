@@ -26,10 +26,14 @@ from app.glossary import DittoGlossary
 from app.models import EventInProgressError
 from app.queue import (
     FLUSH_ENDPOINT_PATH,
+    RECONCILE_ENDPOINT_PATH,
     QStashFlushScheduler,
+    QStashReconcileSchedule,
     UpstashQueueStore,
     flush_callback_url,
+    reconcile_callback_url,
 )
+from app.reconcile import TranslationReconciler
 from app.security import SignatureError
 from app.service import DittoTranslationService
 from app.store import TranslationStore
@@ -130,10 +134,41 @@ def create_app() -> FastAPI:
                 detail="Translation queue is not configured",
             )
         raw_body = await request.body()
-        verify_qstash_request(settings, request.headers.get("upstash-signature"), raw_body)
+        verify_qstash_request(
+            settings,
+            request.headers.get("upstash-signature"),
+            raw_body,
+            url=flush_callback_url(settings.public_base_url),
+        )
         project_id = flush_project_id(raw_body)
         result = await run_sync(get_batch_worker().flush, project_id)
+        await run_sync(get_reconcile_schedule().ensure)
         return flush_response(result)
+
+    @app.post(RECONCILE_ENDPOINT_PATH)
+    async def reconcile_translations(request: Request) -> dict[str, object]:
+        settings = get_settings()
+        if not settings.queue_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Translation queue is not configured",
+            )
+        raw_body = await request.body()
+        verify_qstash_request(
+            settings,
+            request.headers.get("upstash-signature"),
+            raw_body,
+            url=reconcile_callback_url(settings.public_base_url),
+        )
+        if not settings.reconcile_cron.strip():
+            return {"enabled": False}
+        result = await run_sync(get_reconciler().reconcile)
+        return {
+            "enabled": True,
+            "checked": result.checked,
+            "recorded": result.recorded,
+            "queued": result.queued,
+        }
 
     @app.post("/translations/backfill")
     async def backfill_translations(body: BackfillRequest, request: Request) -> dict[str, object]:
@@ -173,7 +208,9 @@ def backfill_response(result: BackfillResult) -> dict[str, object]:
     }
 
 
-def verify_qstash_request(settings: Settings, signature: str | None, raw_body: bytes) -> None:
+def verify_qstash_request(
+    settings: Settings, signature: str | None, raw_body: bytes, *, url: str
+) -> None:
     if not signature:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -187,7 +224,7 @@ def verify_qstash_request(settings: Settings, signature: str | None, raw_body: b
         receiver.verify(
             signature=signature,
             body=raw_body.decode("utf-8"),
-            url=flush_callback_url(settings.public_base_url),
+            url=url,
             clock_tolerance=10,
         )
     except (QStashSignatureError, UnicodeDecodeError) as exc:
@@ -348,6 +385,40 @@ def get_batch_worker() -> BatchTranslationWorker:
             batch_timeout_seconds=settings.translation_batch_timeout_seconds,
             glossary=get_glossary(),
         ),
+        ditto_client=DittoApiClient(
+            base_url=settings.ditto_api_base_url,
+            api_token=settings.ditto_api_token,
+            force_variant_creation=settings.ditto_force_variant_creation,
+        ),
+    )
+
+
+@lru_cache
+def get_reconcile_schedule() -> QStashReconcileSchedule:
+    settings = get_settings()
+    queue = get_queue()
+    if queue is None:
+        raise RuntimeError("Translation queue is not configured")
+    return QStashReconcileSchedule(
+        token=settings.qstash_token,
+        base_url=settings.qstash_url,
+        callback_url=reconcile_callback_url(settings.public_base_url),
+        cron=settings.reconcile_cron,
+        store=queue[0],
+    )
+
+
+@lru_cache
+def get_reconciler() -> TranslationReconciler:
+    settings = get_settings()
+    queue = get_queue()
+    if queue is None:
+        raise RuntimeError("Translation queue is not configured")
+    store, scheduler = queue
+    return TranslationReconciler(
+        settings=settings,
+        store=store,
+        scheduler=scheduler,
         ditto_client=DittoApiClient(
             base_url=settings.ditto_api_base_url,
             api_token=settings.ditto_api_token,
