@@ -13,7 +13,13 @@ import app.main as main_module
 from app.batch import BatchTranslationWorker, FlushResult
 from app.config import Settings
 from app.ditto import DittoTextItem
-from app.glossary import DittoGlossary, Glossary, GlossaryError, GlossaryTerm
+from app.glossary import (
+    DittoGlossary,
+    Glossary,
+    GlossaryError,
+    GlossaryTerm,
+    glossary_problems,
+)
 from app.models import ProcessOutcome
 from app.security import signed_headers
 from app.service import DittoTranslationService
@@ -414,15 +420,26 @@ def test_glossary_rules_are_checked_and_corrected_once(
             "Read %1$d",
             ["must keep every placeholder and tag of the source unchanged"],
         ),
+        ("{0}, 환영합니다", "Welcome, {0}", []),
+        *(
+            (
+                f"{token} 환영합니다",
+                "Welcome",
+                ["must keep every placeholder and tag of the source unchanged"],
+            )
+            for token in ("{0}", "%.*f", "%@")
+        ),
         ("100%로 달성", "Reached 100%", []),
         ("목표 달성", "Goal reached.", ["must not end with a period, because the source does not"]),
         ("目標 達成", "目標達成。", ["must not end with a period, because the source does not"]),
         ("목표 달성!", "Goal reached.", []),
         ("7일 중 3일", "3 of 7 days", []),
-        ("7일 중 3일", "3 days", ["must contain every number of the source: 7"]),
-        ("7일 중 3일", "3 of 17 days", ["must contain every number of the source: 7"]),
+        ("7일 중 3일", "3 days", ["must contain the number 7 of the source"]),
+        ("7일 중 3일", "3 of 17 days", ["must contain the number 7 of the source"]),
         ("09:30 시작", "Starts at 9:30", []),
         ("12월 25일", "December 25", []),
+        ("제3자 제공 동의", "Consent to third-party sharing", []),
+        ("비밀번호 8자 이상", "Long password", ["must contain the number 8 of the source"]),
         ("10000원", "10,000 won", []),
         ("1만원", "10,000 won", []),
         ("4.5점", "4.5 points", []),
@@ -559,6 +576,55 @@ def test_the_better_result_is_kept_and_remaining_problems_are_logged(
     logged = " ".join(str(vars(record)) for record in caplog.records)
     for text in ("독서", "Reading", "records", "ditto-secret"):
         assert text not in logged
+
+
+@pytest.mark.parametrize(
+    ("source", "first", "second", "kept"),
+    [
+        ("지금 5원에 시작", "Start now for 5 KRW.", "Start $6", "first"),
+        ("{price}에 시작", "Start now for {price}.", "Start now", "first"),
+        ("{price}에 시작", "Start now", "Start now for {price}.", "second"),
+        ("5일 중 3일", "Days", "3 days in total", "second"),
+    ],
+)
+def test_correction_never_loses_a_value_the_first_result_kept(
+    settings: Settings, source: str, first: str, second: str, kept: str
+) -> None:
+    translator, _ = make_translator(
+        settings,
+        batch({"id": "1", "en": first}),
+        batch({"id": "1", "en": second}),
+        api=FakeStyleGuideApi(EN_GUIDE),
+    )
+
+    result = translator.translate_batch(
+        source_locale="ko",
+        target_locales=("en",),
+        texts={"a": source},
+        contexts={"a": ItemContext(max_characters={"en": 10})},
+    )
+
+    assert result == {"a": {"en": first if kept == "first" else second}}
+
+
+def test_term_with_a_line_break_is_translated_with_the_break(settings: Settings) -> None:
+    translator, models = make_translator(
+        settings,
+        {"en": "Reading\nlog", "ja": "読書\n記録"},
+        api=FakeStyleGuideApi(EN_GUIDE, JA_GUIDE),
+    )
+
+    result = translator.translate(source_locale="ko", target_locales=LOCALES, text="독서\n기록")
+
+    assert result == {"en": "Reading\nlog", "ja": "読書\n記録"}
+    assert len(models.calls) == 1
+
+
+def test_percent_sign_next_to_a_term_is_not_a_placeholder() -> None:
+    term = GlossaryTerm(source="할인", locale="ja", term="割引")
+
+    assert Glossary([term]).terms_in("10%할인", ("ja",)) == (term,)
+    assert glossary_problems("10%割引", [term]) == []
 
 
 def test_empty_correction_is_ignored(settings: Settings) -> None:

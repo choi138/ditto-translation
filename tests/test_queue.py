@@ -5,6 +5,7 @@ import hashlib
 import json
 import time
 import uuid
+from itertools import chain, repeat
 from pathlib import Path
 from typing import Any
 
@@ -378,6 +379,33 @@ def test_flush_stops_at_the_time_budget_and_reschedules(settings: Settings) -> N
     assert translator.calls == [{"a": "가", "b": "나"}]
     assert result.remaining == 1
     assert scheduler.calls == [(PROJECT, settings.flush_debounce_seconds)]
+
+
+def test_slow_listing_does_not_block_every_flush(settings: Settings) -> None:
+    store, scheduler = InMemoryQueueStore(), FakeScheduler()
+    seed(store, ("a", "가"), ("b", "나"), ("c", "다"))
+    ticks = chain([0.0], repeat(settings.flush_time_budget_seconds + 1.0))
+    worker, translator, _ = make_worker(settings, store, scheduler, clock=lambda: next(ticks))
+
+    first = worker.flush(PROJECT)
+
+    assert (first.translated, first.remaining) == (2, 1)
+    assert translator.calls == [{"a": "가", "b": "나"}]
+
+
+def test_failed_slow_listing_defers_every_item(settings: Settings) -> None:
+    store, scheduler = InMemoryQueueStore(), FakeScheduler()
+    seed(store, ("a", "가"), ("b", "나"), ("c", "다"))
+    ticks = chain([0.0], repeat(settings.flush_time_budget_seconds + 1.0))
+    ditto = FakeBatchDittoClient(listing_failures=settings.ditto_retry_attempts)
+    worker, translator, _ = make_worker(
+        settings, store, scheduler, ditto=ditto, clock=lambda: next(ticks)
+    )
+
+    result = worker.flush(PROJECT)
+
+    assert result.deferred == 3
+    assert translator.calls == []
 
 
 def test_flush_processes_at_most_the_configured_items(settings: Settings) -> None:

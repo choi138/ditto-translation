@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Protocol, cast
 
@@ -13,22 +13,20 @@ from google import genai
 from google.genai import types
 
 from app.glossary import Glossary, GlossaryProvider, GlossaryTerm, glossary_problems
-from app.source_locale import NON_COPY
+from app.source_locale import LINE_BREAK, NON_COPY, PRINTF
 
 logger = logging.getLogger(__name__)
 
 _HTML_TAG = re.compile(r"</?[A-Za-z][^<>]*>")
 _HANGUL = re.compile("[\u3131-\u318e\uac00-\ud7a3]")
-_LINE_BREAK = re.compile("[\n\u2028]")
 # ICU branches such as "{# 개}" hold copy that a translation has to change, so only the argument of
 # an ICU message is compared.
 _PLACEHOLDER = re.compile(
-    r"\{\{.*?\}\}|\{[^\s,{}]+\s*,\s*\w+|\{[A-Za-z_][\w.]*\}|</?[A-Za-z][^<>]*>"
-    r"|%(?:\d+\$)?[-+#0]*\d*(?:\.\d+)?[A-Za-z@]",
+    r"\{\{.*?\}\}|\{[^\s,{}]+\s*,\s*\w+|\{\w[\w.]*\}|</?[A-Za-z][^<>]*>|" + PRINTF,
     re.ASCII,
 )
-# English writes month numbers ("12월") as names, and "1만" becomes 10,000.
-_NUMBER = re.compile(r"\d+(?:\.\d+)?(?![\d.]*\d|\s*[월만억천])")
+# English writes month numbers ("12월") as names, "1만" becomes 10,000, and "제3자" a third party.
+_NUMBER = re.compile(r"\d+(?:\.\d+)?(?![\d.]*\d|\s*[월만억천]|(?<=제3)자)")
 
 
 @dataclass(frozen=True)
@@ -310,7 +308,9 @@ class GeminiTranslator:
                 remaining = problems
                 if correction.strip():
                     remaining = item.problems_with(correction, locale)
-                if len(remaining) < len(problems):
+                if correction.strip() and _is_better(
+                    item.text, item.previous[locale], problems, correction, remaining
+                ):
                     corrected[item_id][locale] = correction
                 else:
                     remaining = problems
@@ -473,21 +473,43 @@ class GeminiTranslator:
         return translations
 
 
+def _is_better(
+    source: str,
+    first: str,
+    first_problems: Sequence[str],
+    correction: str,
+    correction_problems: Sequence[str],
+) -> bool:
+    lost_first = set(value_problems(source, first))
+    lost_now = set(value_problems(source, correction))
+    return lost_now <= lost_first and (len(lost_now), len(correction_problems)) < (
+        len(lost_first),
+        len(first_problems),
+    )
+
+
 def format_problems(source: str, translation: str) -> list[str]:
     problems: list[str] = []
-    line_breaks = len(_LINE_BREAK.findall(source))
-    if len(_LINE_BREAK.findall(translation)) != line_breaks:
+    line_breaks = len(LINE_BREAK.findall(source))
+    if len(LINE_BREAK.findall(translation)) != line_breaks:
         problems.append(f"must have exactly {line_breaks} line breaks, like the source")
-    if Counter(_PLACEHOLDER.findall(source)) != Counter(_PLACEHOLDER.findall(translation)):
-        problems.append("must keep every placeholder and tag of the source unchanged")
-    translated_numbers = _numbers(translation)
-    missing = [number for number in _numbers(source) if number not in translated_numbers]
-    if missing:
-        problems.append(f"must contain every number of the source: {', '.join(missing)}")
+    problems += value_problems(source, translation)
     if translation.rstrip().endswith((".", "。")) and not source.rstrip().endswith(
         (".", "。", "!", "?", "…")
     ):
         problems.append("must not end with a period, because the source does not")
+    return problems
+
+
+def value_problems(source: str, translation: str) -> list[str]:
+    translated_numbers = _numbers(translation)
+    problems = [
+        f"must contain the number {number} of the source"
+        for number in _numbers(source)
+        if number not in translated_numbers
+    ]
+    if Counter(_PLACEHOLDER.findall(source)) != Counter(_PLACEHOLDER.findall(translation)):
+        problems.append("must keep every placeholder and tag of the source unchanged")
     return problems
 
 

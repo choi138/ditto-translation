@@ -57,8 +57,10 @@ path knows only the webhook payload.
   time ranges cannot be checked this way; only the prompt covers them.
 - **Check and correction.** Each item and locale is checked separately, and only
   failing ones are sent again, in one request with the previous translation and
-  the problems. A correction replaces the first result only when it has fewer
-  problems, so a correction can never make the checks worse. An empty correction
+  the problems. A correction replaces the first result only when it loses no
+  number, placeholder, or tag that the first one kept, and then has fewer lost
+  values or fewer problems. A shorter text with a wrong price is worse than a
+  long one. An empty correction
   is ignored. A disallowed wording counts only at the start of a Latin word
   (`test` does not match `latest`) and not inside a placeholder or tag.
 - **Item context.** `ItemContext` is a frozen dataclass passed next to the texts.

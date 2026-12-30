@@ -83,6 +83,10 @@ The system SHALL find glossary source terms in base text with or without the spa
 - **THEN** the system writes the glossary wording verbatim for that target locale and does not request that locale from the translation provider
 - **AND** the system does not send the item at all when every target locale is covered
 
+#### Scenario: Whole text equals a term but has a line break
+- **WHEN** a base text equals a source term except for a line break between its words
+- **THEN** the system requests a translation and accepts the term with a line break in it
+
 #### Scenario: Text contains terms
 - **WHEN** base texts of a translation request contain glossary terms
 - **THEN** each text is sent with only its own matching entries, and the prompt asks to use them exactly as written, including capitalization
@@ -122,11 +126,15 @@ The system SHALL check every translation for glossary terms missing in its text 
 - **THEN** the system reports `7` as missing
 
 #### Scenario: Correction fixes the problems
-- **WHEN** the corrected translation has fewer problems than the first one
+- **WHEN** the corrected translation keeps every number, placeholder, and tag that the first one kept, and it lost fewer of them or has fewer problems
 - **THEN** the system uses the corrected translation
 
+#### Scenario: Correction loses a value
+- **WHEN** the corrected translation lacks a number or changes a placeholder or tag that the first translation kept
+- **THEN** the system keeps the first translation, even when the correction has fewer problems
+
 #### Scenario: Correction is not better
-- **WHEN** the corrected translation has as many problems as the first one or more
+- **WHEN** the corrected translation lost as many values as the first one and has as many problems or more
 - **THEN** the system keeps the first translation
 
 #### Scenario: Only failing translations are corrected
