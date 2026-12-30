@@ -9,6 +9,15 @@ Python FastAPI service for translating Ditto text changes through the Gemini API
 - Base text written in another configured language is treated as that language:
   English base text syncs the `en` variant and updates `ja`, and the `ko`
   variant keeps its current copy. Text without letters counts as `ko`.
+- Translations are written as short native UI copy that addresses the reader,
+  not word for word. Placeholders, markup, and facts stay as they are.
+- With a [glossary](#glossary), Korean terms are translated with the wording set
+  there. In queued batches, Gemini also gets each item's Ditto block name, notes,
+  and character limit.
+- A translation that breaks a glossary term, a character limit, or the format of
+  the source (line breaks, placeholders, numbers, final period), or that still
+  contains Korean text, is sent back to Gemini once. The better result is
+  written, and problems that remain are logged as counts.
 - Edits to an `en`, `ja`, or `ko` variant stay in that variant and are not
   translated into other locales.
 - The base text is never overwritten.
@@ -27,6 +36,9 @@ Copy `.env.example` to `.env` and set:
 - `ALLOW_UNSIGNED_WEBHOOKS`: keep `false` in production; set `true` only for local unsigned tests.
 - `DITTO_LOCALE_VARIANT_IDS`: JSON mapping from locale code to Ditto variant developer ID.
   Use `null` only for locales that should update base text instead of a variant.
+- `DITTO_GLOSSARY_STYLEGUIDE_IDS`: JSON list of Ditto style guide developer IDs
+  used as the glossary; default is `[]`, which turns the glossary off.
+- `DITTO_GLOSSARY_TTL_SECONDS`: how long a loaded glossary is reused; default is `300`.
 - `GEMINI_API_KEY`: Gemini API key used by the translation provider.
 - `TRANSLATION_MODEL`: default is `gemini-3.1-flash-lite`.
 - `TRANSLATION_TIMEOUT_SECONDS`: Gemini request timeout in seconds; default is `10.0`.
@@ -79,6 +91,49 @@ removing `PUBLIC_BASE_URL` and redeploying is the rollback switch. Tuning knobs:
 `FLUSH_MAX_ITEMS` (100 per flush), `FLUSH_DEBOUNCE_SECONDS` (5),
 `FLUSH_RETRY_DELAY_SECONDS` (30), `FLUSH_TIME_BUDGET_SECONDS` (200, below the
 300-second Vercel limit), and `PENDING_MAX_ATTEMPTS` (5).
+
+## Glossary
+
+The glossary lives in Ditto style guides, so writers can change it without a
+deployment. A change takes effect after `DITTO_GLOSSARY_TTL_SECONDS`.
+
+1. Create one style guide per target language and connect it to that language's
+   variant, which must be in `DITTO_LOCALE_VARIANT_IDS`. Style guides without
+   such a variant are ignored.
+2. Add a word list section with one entry per term:
+   - **Term**: the wording to use, with its exact capitalization, for example
+     `Reading log`.
+   - **Disallowed**: wordings that must not appear, for example `Reading record`.
+   - **Description**: one `ko: <Korean term>` line per Korean source term, using
+     the `BASE_LOCALE` code as the prefix. Other lines are notes for people.
+     Entries without such a line are ignored.
+
+     ```text
+     Shown on the home tab.
+     ko: 독서 기록
+     ko: 읽기 일지
+     ```
+
+3. Set the developer IDs, for example
+   `DITTO_GLOSSARY_STYLEGUIDE_IDS=["en-words","ja-words"]`, and redeploy.
+
+How terms are used:
+
+- Only Korean base text uses the glossary. The longest term wins, and when two
+  style guides define the same source for one language, the one listed first wins.
+- `ko: 독서 기록` also matches `독서기록`, but `ko: 북클럽` does not match `북 클럽`,
+  because a spaced spelling is often a common noun. Add a `ko:` line for each
+  spelling that needs the term.
+- A base text that is exactly one term gets the glossary wording without a
+  Gemini request, even when the wording is over the character limit.
+- A term also matches inside a longer word, so avoid one-syllable sources and
+  add the longer word as its own entry when it needs another wording.
+- When a configured style guide cannot be read or does not exist, nothing is
+  translated without it: queued items are deferred and synchronous webhooks fail
+  so Ditto redelivers them. Like any other failure, a queued item is dropped
+  after `PENDING_MAX_ATTEMPTS`. A glossary that was loaded before is still used.
+
+Set `DITTO_GLOSSARY_STYLEGUIDE_IDS=[]` and redeploy to turn the glossary off.
 
 ## Automatic developer IDs
 

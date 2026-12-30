@@ -4,7 +4,9 @@ import re
 
 from app.config import Settings
 
-_NON_COPY = re.compile(r"\{\{.*?\}\}|\{[^{}]*\}|</?[A-Za-z][^<>]*>|%\w")
+PRINTF = r"%(?:[0-9]+\$)?[-+#0]*(?:[0-9]+|\*)?(?:\.(?:[0-9]+|\*))?[A-Za-z@]"
+NON_COPY = re.compile(rf"\{{\{{.*?\}}\}}|\{{[^{{}}]*\}}|</?[A-Za-z][^<>]*>|{PRINTF}")
+LINE_BREAK = re.compile("[\n\u2028]")
 _SCRIPT_LOCALES = (
     ("ko", re.compile(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]")),
     ("ja", re.compile(r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff]")),
@@ -13,7 +15,7 @@ _SCRIPT_LOCALES = (
 
 
 def detect_base_text_locale(text: str, settings: Settings) -> str:
-    copy = _NON_COPY.sub(" ", text)
+    copy = NON_COPY.sub(" ", text)
     for locale, script in _SCRIPT_LOCALES:
         if script.search(copy):
             return locale if locale in settings.supported_locales else settings.base_locale
