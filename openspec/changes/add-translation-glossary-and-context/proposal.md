@@ -15,8 +15,9 @@ the writer's notes, or the character limit of a text item.
 - Ditto style guides can act as a glossary. A term is used exactly as written,
   and a base text that equals a term is not sent to the model.
 - Queued batches send the block name, notes, and character limits of each item.
-- Translations that break a glossary term or a character limit are corrected
-  once.
+- Translations that break a glossary term, a character limit, or the format of
+  the source (line breaks, placeholders, numbers, final period), or that
+  still contain Korean text, are corrected once.
 - A configured glossary that cannot be loaded stops translation instead of
   producing translations without it.
 

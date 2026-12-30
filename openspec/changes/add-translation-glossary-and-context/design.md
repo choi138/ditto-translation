@@ -44,6 +44,15 @@ path knows only the webhook payload.
   whole text. Items of one batch can then need different locales. The response
   schema stays the same for all items, and an item that needs fewer locales
   lists its own `target_locales`; other values are ignored.
+- **Glossary per item.** Each item carries only the entries that occur in its own
+  text. With one list for the whole batch, the model also applied a term to
+  similar phrases in other items.
+- **Format checks.** Shorter copy made the model drop line breaks and numbers and
+  add periods, although the prompt forbids it. These rules can be checked
+  without judging the wording, so they are part of the check. Month numbers are
+  skipped, because English writes them as names. Korean text
+  left in another language is found the same way. Lost conditions and changed
+  time ranges cannot be checked this way; only the prompt covers them.
 - **Check and correction.** Each item and locale is checked separately, and only
   failing ones are sent again, in one request with the previous translation and
   the problems. A correction replaces the first result only when it has fewer
@@ -62,6 +71,9 @@ path knows only the webhook payload.
   no new batch after its time budget, but a running batch is not interrupted.
 - A short term can match inside an unrelated longer word. The README tells
   writers to avoid one-syllable sources and to add the longer word as an entry.
+- Completeness wins over a character limit, so a condition that does not fit
+  leaves the translation too long. The problem count is logged.
+- A number that a translation writes as a word costs one extra request.
 - A term longer than the character limit cannot satisfy both checks. The first
   result is kept and the problem count is logged.
 - Checks cover terms and length only. Dropped facts or placeholders are left to

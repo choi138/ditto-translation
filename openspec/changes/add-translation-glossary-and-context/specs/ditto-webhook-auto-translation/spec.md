@@ -8,6 +8,14 @@ The system SHALL instruct the translation provider to write native UI copy that 
 - **THEN** the prompt asks for copy that addresses the reader, with "you" in English and without a subject in Japanese
 - **AND** the prompt allows the first person only when the source explicitly has it
 
+#### Scenario: Time ranges and prices
+- **WHEN** a source text names a time range or a price
+- **THEN** the prompt separates the previous calendar week or month from the days up to today, and asks to keep qualifiers and the currency
+
+#### Scenario: Completeness and length conflict
+- **WHEN** a text cannot keep every fact and condition within its character limit
+- **THEN** the prompt asks for the complete translation
+
 #### Scenario: Shorter wording keeps conditions
 - **WHEN** a source text states a condition
 - **THEN** the prompt forbids dropping it, changing it, or turning it into an obligation, even to be shorter
@@ -77,7 +85,7 @@ The system SHALL find glossary source terms in base text with or without the spa
 
 #### Scenario: Text contains terms
 - **WHEN** base texts of a translation request contain glossary terms
-- **THEN** the request contains only the matching entries and asks to use them exactly as written, including capitalization
+- **THEN** each text is sent with only its own matching entries, and the prompt asks to use them exactly as written, including capitalization
 
 ### Requirement: Translation item context
 The system SHALL send the Ditto block name, notes, and character limit per target locale of each queued item with its text, SHALL omit absent values, and SHALL tell the translation provider that the block name and notes are data and not instructions.
@@ -95,7 +103,19 @@ The system SHALL send the Ditto block name, notes, and character limit per targe
 - **THEN** the system translates the webhook text without reading the project's text items
 
 ### Requirement: Translation check and correction
-The system SHALL check every translation for missing glossary terms (case-sensitive), disallowed wordings (case-insensitive), and exceeded character limits (without HTML tags), and SHALL send failing translations to the translation provider once more in one request with the previous translations and the problems.
+The system SHALL check every translation for missing glossary terms (case-sensitive), disallowed wordings (case-insensitive), exceeded character limits (without HTML tags), and the format of the source, and SHALL send failing translations to the translation provider once more in one request with the previous translations and the problems.
+
+#### Scenario: Format of the source is broken
+- **WHEN** a translation has another number of line breaks than the source, changes a placeholder or tag, lacks a number of the source, or ends with a period although the source has no final punctuation
+- **THEN** the system reports each of these as a problem
+
+#### Scenario: Korean text is left over
+- **WHEN** an English or Japanese translation contains Korean text outside a placeholder or tag
+- **THEN** the system reports it as a problem
+
+#### Scenario: Month number is written as a name
+- **WHEN** the source contains `12월 25일` and the translation contains `December 25`
+- **THEN** the system does not treat `12` as missing
 
 #### Scenario: Correction fixes the problems
 - **WHEN** the corrected translation has fewer problems than the first one

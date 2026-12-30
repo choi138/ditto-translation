@@ -14,9 +14,10 @@ Python FastAPI service for translating Ditto text changes through the Gemini API
 - With a [glossary](#glossary), Korean terms are translated with the wording set
   there. In queued batches, Gemini also gets each item's Ditto block name, notes,
   and character limit.
-- A translation that breaks a glossary term or a character limit is sent back
-  to Gemini once. The better result is written, and problems that remain are
-  logged as counts.
+- A translation that breaks a glossary term, a character limit, or the format of
+  the source (line breaks, placeholders, numbers, final period), or that still
+  contains Korean text, is sent back to Gemini once. The better result is
+  written, and problems that remain are logged as counts.
 - Edits to an `en`, `ja`, or `ko` variant stay in that variant and are not
   translated into other locales.
 - The base text is never overwritten.

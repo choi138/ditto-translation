@@ -24,6 +24,7 @@ from app.translator import (
     SYSTEM_INSTRUCTION,
     GeminiTranslator,
     ItemContext,
+    format_problems,
 )
 from tests.gemini_fakes import FakeModels, fake_client
 from tests.glossary_fakes import (
@@ -301,6 +302,7 @@ def test_requests_contain_only_terms_that_occur_in_the_text(settings: Settings) 
         batch(
             {"id": "1", "en": "See your Reading log", "ja": "読書記録を見る"},
             {"id": "2", "en": "Delete your Reading log", "ja": "読書記録を削除"},
+            {"id": "3", "en": "Goal", "ja": "目標"},
         ),
         api=api,
     )
@@ -309,10 +311,10 @@ def test_requests_contain_only_terms_that_occur_in_the_text(settings: Settings) 
     translator.translate_batch(
         source_locale="ko",
         target_locales=LOCALES,
-        texts={"a": "독서 기록 보기", "b": "독서기록 삭제"},
+        texts={"a": "독서 기록 보기", "b": "독서기록 삭제", "c": "목표"},
     )
 
-    expected = [
+    glossary = [
         {
             "source": "독서 기록",
             "target_locale": "en",
@@ -321,7 +323,10 @@ def test_requests_contain_only_terms_that_occur_in_the_text(settings: Settings) 
         },
         {"source": "독서 기록", "target_locale": "ja", "term": "読書記録"},
     ]
-    assert [request["glossary"] for request in models.requests] == [expected, expected]
+    [single, batched] = models.requests
+    assert single["glossary"] == glossary
+    assert "glossary" not in batched
+    assert [item.get("glossary") for item in batched["items"]] == [glossary, glossary, None]
 
 
 def test_english_source_is_translated_without_the_glossary(settings: Settings) -> None:
@@ -348,7 +353,6 @@ def test_english_source_is_translated_without_the_glossary(settings: Settings) -
             ],
         ),
         ("Open the Reading log and the reading records", ['must not contain "Reading record"']),
-        ("Open the Reading log {{reading record}}", []),
         ("Open the Reading log in Spreading records", []),
     ],
 )
@@ -376,6 +380,55 @@ def test_glossary_rules_are_checked_and_corrected_once(
     assert instruction(models, 1) == SYSTEM_INSTRUCTION + CORRECTION_INSTRUCTION
 
 
+@pytest.mark.parametrize(
+    ("source", "translation", "problems"),
+    [
+        ("오늘의\n목표", "Your goal\nfor today", []),
+        ("오늘의\n목표", "Your goal", ["must have exactly 1 line breaks, like the source"]),
+        ("목표", "Your\ngoal", ["must have exactly 0 line breaks, like the source"]),
+        ("<b>{{name}}</b>님 {n}회", "{n} times, <b>{{name}}</b>", []),
+        (
+            "<b>{{name}}</b>님",
+            "<b>{{username}}</b>",
+            ["must keep every placeholder and tag of the source unchanged"],
+        ),
+        (
+            "{n, plural, other {# 권}} 읽음",
+            "Read {n, plural, one {# book} other {# books}}",
+            [],
+        ),
+        ("100%로 달성", "Reached 100%", []),
+        ("목표 달성", "Goal reached.", ["must not end with a period, because the source does not"]),
+        ("目標 達成", "目標達成。", ["must not end with a period, because the source does not"]),
+        ("목표 달성!", "Goal reached.", []),
+        ("7일 중 3일", "3 of 7 days", []),
+        ("7일 중 3일", "3 days", ["must contain every number of the source: 7"]),
+        ("12월 25일", "December 25", []),
+        ("10000원", "10,000 won", []),
+        ("1만원", "10,000 won", []),
+        ("4.5점", "4.5 points", []),
+    ],
+)
+def test_format_of_the_source_is_checked(
+    source: str, translation: str, problems: list[str]
+) -> None:
+    assert format_problems(source, translation) == problems
+
+
+def test_korean_left_in_a_translation_is_corrected(settings: Settings) -> None:
+    translator, models = make_translator(
+        settings,
+        {"en": "{{이름}}, 5원", "ja": "{{이름}}、5ウォン"},
+        {"en": "{{이름}}, 5 KRW"},
+        api=FakeStyleGuideApi(EN_GUIDE),
+    )
+
+    result = translator.translate(source_locale="ko", target_locales=LOCALES, text="{{이름}}, 5원")
+
+    assert result == {"en": "{{이름}}, 5 KRW", "ja": "{{이름}}、5ウォン"}
+    assert models.requests[1]["problems"] == {"en": ["must not contain Korean text"]}
+
+
 def test_a_wording_required_by_another_term_is_not_a_problem(settings: Settings) -> None:
     api = FakeStyleGuideApi(
         style_guide(
@@ -398,11 +451,11 @@ def test_only_failing_items_and_locales_are_corrected_in_one_request(settings: S
         batch(
             {"id": "1", "en": "See your records", "ja": "読書記録を見る"},
             {"id": "2", "en": "Goal", "ja": "目標"},
-            {"id": "3", "en": "<b>Start</b> now", "ja": "今すぐ始めましょう"},
+            {"id": "3", "en": "<b>Start</b> now", "ja": "<b>今すぐ</b>始めましょう"},
         ),
         batch(
             {"id": "1", "en": "See your Reading log", "ja": "ignored"},
-            {"id": "2", "en": "ignored", "ja": "今すぐ開始"},
+            {"id": "2", "en": "ignored", "ja": "<b>今すぐ</b>開始"},
         ),
         api=FakeStyleGuideApi(EN_GUIDE, JA_GUIDE),
     )
@@ -417,33 +470,33 @@ def test_only_failing_items_and_locales_are_corrected_in_one_request(settings: S
     assert result == {
         "a": {"en": "See your Reading log", "ja": "読書記録を見る"},
         "b": {"en": "Goal", "ja": "目標"},
-        "c": {"en": "<b>Start</b> now", "ja": "今すぐ開始"},
+        "c": {"en": "<b>Start</b> now", "ja": "<b>今すぐ</b>開始"},
     }
     assert len(models.calls) == 2
     assert models.requests[1] == {
         "source_locale": "ko",
         "target_locales": ["en", "ja"],
-        "glossary": [
-            {
-                "source": "독서 기록",
-                "target_locale": "en",
-                "term": "Reading log",
-                "avoid": ["Reading record"],
-            }
-        ],
         "items": [
             {
                 "id": "1",
                 "text": "독서 기록 보기",
                 "previous": {"en": "See your records"},
                 "problems": {"en": ['must contain "Reading log" exactly as written']},
+                "glossary": [
+                    {
+                        "source": "독서 기록",
+                        "target_locale": "en",
+                        "term": "Reading log",
+                        "avoid": ["Reading record"],
+                    }
+                ],
                 "target_locales": ["en"],
             },
             {
                 "id": "2",
                 "text": "<b>지금</b> 시작",
                 "max_characters": {"ja": 5},
-                "previous": {"ja": "今すぐ始めましょう"},
+                "previous": {"ja": "<b>今すぐ</b>始めましょう"},
                 "problems": {"ja": ["must have at most 5 characters, but has 9"]},
                 "target_locales": ["ja"],
             },
@@ -572,7 +625,7 @@ def test_batch_items_carry_their_context(settings: Settings) -> None:
     ],
 )
 def test_prompt_keeps_the_preservation_rules(preserved: str) -> None:
-    [rule] = [line for line in SYSTEM_INSTRUCTION.splitlines() if line.startswith("Preserve ")]
+    [rule] = [line for line in SYSTEM_INSTRUCTION.splitlines() if line.startswith("- Preserve ")]
     assert preserved in rule
 
 

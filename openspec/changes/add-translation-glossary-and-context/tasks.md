@@ -11,7 +11,7 @@
 
 - [x] 2.1 Rewrite the prompt for native product copy, glossary, and item context.
 - [x] 2.2 Send block name, notes, and character limits from the queue worker.
-- [x] 2.3 Check glossary terms, disallowed wordings, and length, and correct failing translations once.
+- [x] 2.3 Check glossary terms, disallowed wordings, length, and the format of the source, and correct failing translations once.
 
 ## 3. Tests
 
