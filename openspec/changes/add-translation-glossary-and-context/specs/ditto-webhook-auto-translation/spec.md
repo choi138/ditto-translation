@@ -103,7 +103,7 @@ The system SHALL send the Ditto block name, notes, and character limit per targe
 - **THEN** the system translates the webhook text without reading the project's text items
 
 ### Requirement: Translation check and correction
-The system SHALL check every translation for missing glossary terms (case-sensitive), disallowed wordings (case-insensitive), exceeded character limits (without HTML tags), and the format of the source, and SHALL send failing translations to the translation provider once more in one request with the previous translations and the problems.
+The system SHALL check every translation for glossary terms missing in its text outside placeholders and tags (case-sensitive), disallowed wordings (case-insensitive), exceeded character limits (without HTML tags), and the format of the source, and SHALL send failing translations to the translation provider once more in one request with the previous translations and the problems.
 
 #### Scenario: Format of the source is broken
 - **WHEN** a translation has another number of line breaks than the source, changes a placeholder or tag, lacks a number of the source, or ends with a period although the source has no final punctuation
@@ -116,6 +116,10 @@ The system SHALL check every translation for missing glossary terms (case-sensit
 #### Scenario: Month number is written as a name
 - **WHEN** the source contains `12월 25일` and the translation contains `December 25`
 - **THEN** the system does not treat `12` as missing
+
+#### Scenario: Number is part of another number
+- **WHEN** the source contains `7일` and the translation contains `17 days` but not `7`
+- **THEN** the system reports `7` as missing
 
 #### Scenario: Correction fixes the problems
 - **WHEN** the corrected translation has fewer problems than the first one

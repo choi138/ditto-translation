@@ -20,10 +20,15 @@ logger = logging.getLogger(__name__)
 _HTML_TAG = re.compile(r"</?[A-Za-z][^<>]*>")
 _HANGUL = re.compile("[\u3131-\u318e\uac00-\ud7a3]")
 _LINE_BREAK = re.compile("[\n\u2028]")
-# ICU branches such as "{# 개}" hold copy that a translation has to change.
-_PLACEHOLDER = re.compile(r"\{\{.*?\}\}|\{[A-Za-z_][\w.]*\}|</?[A-Za-z][^<>]*>|%\w", re.ASCII)
-# English writes Korean month numbers ("12월") as names.
-_NUMBER = re.compile(r"\d+(?:\.\d+)?(?![\d.]*\d|\s*월)")
+# ICU branches such as "{# 개}" hold copy that a translation has to change, so only the argument of
+# an ICU message is compared.
+_PLACEHOLDER = re.compile(
+    r"\{\{.*?\}\}|\{[^\s,{}]+\s*,\s*\w+|\{[A-Za-z_][\w.]*\}|</?[A-Za-z][^<>]*>"
+    r"|%(?:\d+\$)?[-+#0]*\d*(?:\.\d+)?[A-Za-z@]",
+    re.ASCII,
+)
+# English writes month numbers ("12월") as names, and "1만" becomes 10,000.
+_NUMBER = re.compile(r"\d+(?:\.\d+)?(?![\d.]*\d|\s*[월만억천])")
 
 
 @dataclass(frozen=True)
@@ -475,12 +480,8 @@ def format_problems(source: str, translation: str) -> list[str]:
         problems.append(f"must have exactly {line_breaks} line breaks, like the source")
     if Counter(_PLACEHOLDER.findall(source)) != Counter(_PLACEHOLDER.findall(translation)):
         problems.append("must keep every placeholder and tag of the source unchanged")
-    translated_numbers = _join_thousands(NON_COPY.sub(" ", translation))
-    missing = [
-        number
-        for number in dict.fromkeys(_NUMBER.findall(_join_thousands(NON_COPY.sub(" ", source))))
-        if number not in translated_numbers
-    ]
+    translated_numbers = _numbers(translation)
+    missing = [number for number in _numbers(source) if number not in translated_numbers]
     if missing:
         problems.append(f"must contain every number of the source: {', '.join(missing)}")
     if translation.rstrip().endswith((".", "。")) and not source.rstrip().endswith(
@@ -490,8 +491,9 @@ def format_problems(source: str, translation: str) -> list[str]:
     return problems
 
 
-def _join_thousands(text: str) -> str:
-    return re.sub(r"(?<=\d),(?=\d{3})", "", text)
+def _numbers(text: str) -> dict[str, None]:
+    copy = re.sub(r"(?<=\d),(?=\d{3})", "", NON_COPY.sub(" ", text))
+    return dict.fromkeys(number.lstrip("0") or "0" for number in _NUMBER.findall(copy))
 
 
 def parse_batch_translation_json(
