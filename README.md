@@ -118,9 +118,11 @@ deployment. A change takes effect after `DITTO_GLOSSARY_TTL_SECONDS`.
 
 How terms are used:
 
-- Only Korean base text uses the glossary. Spaces do not matter: `독서 기록`
-  also matches `독서기록`. The longest term wins, and when two style guides
-  define the same source for one language, the one listed first wins.
+- Only Korean base text uses the glossary. The longest term wins, and when two
+  style guides define the same source for one language, the one listed first wins.
+- `ko: 독서 기록` also matches `독서기록`, but `ko: 북클럽` does not match `북 클럽`,
+  because a spaced spelling is often a common noun. Add a `ko:` line for each
+  spelling that needs the term.
 - A base text that is exactly one term gets the glossary wording without a
   Gemini request, even when the wording is over the character limit.
 - A term also matches inside a longer word, so avoid one-syllable sources and

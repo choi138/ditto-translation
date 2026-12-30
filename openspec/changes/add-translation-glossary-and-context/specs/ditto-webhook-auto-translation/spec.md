@@ -52,9 +52,9 @@ The system SHALL reuse a loaded glossary for `DITTO_GLOSSARY_TTL_SECONDS` and MU
 - **AND** the system tries to load it again for the next translation request
 
 ### Requirement: Glossary matching
-The system SHALL find glossary source terms in base text regardless of whitespace differences, SHALL prefer the longest non-overlapping term, and SHALL ignore placeholders and markup.
+The system SHALL find glossary source terms in base text with or without the spaces of the term, MUST NOT match a term across a space or line break that the term does not have, SHALL prefer the longest non-overlapping term, and SHALL ignore placeholders and markup.
 
-#### Scenario: Different spacing
+#### Scenario: Text omits a space of the term
 - **WHEN** the glossary has the source term `독서 기록` and a base text contains `독서기록`
 - **THEN** the system treats the term as present
 
@@ -62,12 +62,16 @@ The system SHALL find glossary source terms in base text regardless of whitespac
 - **WHEN** the glossary has `독서` and `독서 기록`, and a base text contains only `독서 기록`
 - **THEN** the system uses only the entry for `독서 기록`
 
-#### Scenario: Characters of two unrelated words
-- **WHEN** the characters of a source term appear only across a space, starting in the middle of a word
+#### Scenario: Text has a space that the term does not have
+- **WHEN** the glossary has the source term `북클럽` and a base text contains only `북 클럽`
 - **THEN** the system does not treat the term as present
 
+#### Scenario: Both spellings have an entry
+- **WHEN** the glossary has the source terms `북클럽` and `북 클럽` with different wordings
+- **THEN** the system uses the wording of the spelling that the base text contains
+
 #### Scenario: Whole text equals a term
-- **WHEN** a base text equals a source term, ignoring whitespace
+- **WHEN** a base text equals a source term, with or without the spaces of the term
 - **THEN** the system writes the glossary wording verbatim for that target locale and does not request that locale from the translation provider
 - **AND** the system does not send the item at all when every target locale is covered
 

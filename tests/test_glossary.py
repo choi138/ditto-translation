@@ -114,7 +114,7 @@ def test_glossary_maps_style_guides_to_locales(settings: Settings) -> None:
 def test_first_configured_style_guide_wins_for_the_same_source(settings: Settings) -> None:
     api = FakeStyleGuideApi(
         style_guide("general", "en", word("Reading record", "ko: 독서 기록")),
-        style_guide("mobile", "en", word("Reading log", "ko: 독서기록")),
+        style_guide("mobile", "en", word("Reading log", "ko: 독서  기록")),
     )
     glossary = DittoGlossary(
         settings=with_glossary(settings, ["mobile", "general"]), client=api.client()
@@ -210,7 +210,9 @@ def test_unavailable_or_incomplete_glossary_is_an_error(
         ("오늘의 독서 기록을 확인하세요", ["독서 기록"]),
         ("오늘의 독서기록을 확인하세요", ["독서 기록"]),
         ("독서 목표와 독서 기록", ["독서 기록", "독서"]),
-        ("새 북 클럽 만들기", ["북클럽"]),
+        ("오늘의 독서\n기록을 확인하세요", ["독서 기록"]),
+        ("새 북클럽 만들기", ["북클럽"]),
+        ("새 북 클럽 만들기", []),
         ("필수 영양", []),
         ("수영 기록", ["수영"]),
         ("{{독서 기록}}님, <독서 기록>", ["독서 기록"]),
@@ -227,6 +229,19 @@ def test_glossary_matches_sources_in_text(text: str, sources: list[str]) -> None
     )
 
     assert [term.source for term in glossary.terms_in(text, ("en", "ja"))] == sources
+
+
+def test_each_spelling_of_a_source_can_have_its_own_wording() -> None:
+    glossary = Glossary(
+        [
+            GlossaryTerm(source="북 클럽", locale="en", term="book club"),
+            GlossaryTerm(source="북클럽", locale="en", term="Book Club"),
+        ]
+    )
+
+    for text, term in (("북클럽", "Book Club"), ("북 클럽", "book club")):
+        assert glossary.exact_term(text, "en") == term
+        assert [found.term for found in glossary.terms_in(f"새 {text}", ("en",))] == [term]
 
 
 def test_text_equal_to_a_term_skips_the_model(settings: Settings) -> None:

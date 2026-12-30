@@ -35,9 +35,11 @@ path knows only the webhook payload.
   since a permanent Ditto error would mark a synchronous webhook as skipped. An
   expired copy is better than no translation, so it is used with a warning.
 - **Matching.** Placeholders and tags are excluded, because the model must not
-  translate them. Longer terms claim their text first. A space that only the
-  source text has may also join two unrelated words, so such a match must start
-  at the beginning of a word. Latin terms match whole words only.
+  translate them. Longer terms claim their text first. A term matches with or
+  without its own spaces, but a space the term does not have means another
+  phrase: Korean writes product names as one word and the same words as a common
+  noun with a space. A team that wants both adds a `ko:` line for each spelling.
+  Latin terms match whole words only.
 - **Exact match.** The model is not asked for a locale whose term equals the
   whole text. Items of one batch can then need different locales. The response
   schema stays the same for all items, and an item that needs fewer locales

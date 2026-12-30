@@ -32,18 +32,25 @@ class Glossary:
     def __init__(self, terms: Iterable[GlossaryTerm] = ()) -> None:
         self._terms: dict[str, dict[str, GlossaryTerm]] = {}
         for term in terms:
-            self._terms.setdefault(term.locale, {}).setdefault(_compact(term.source), term)
+            self._terms.setdefault(term.locale, {}).setdefault(_normalize(term.source), term)
         self._patterns = {
             locale: [
                 (by_source[source], _source_pattern(by_source[source].source))
-                for source in sorted(by_source, key=len, reverse=True)
+                for source in sorted(by_source, key=_match_order)
             ]
             for locale, by_source in self._terms.items()
         }
 
     def exact_term(self, text: str, locale: str) -> str | None:
-        term = self._terms.get(locale, {}).get(_compact(text))
-        return term.term if term is not None else None
+        copy = _normalize(text)
+        return next(
+            (
+                term.term
+                for term, pattern in self._patterns.get(locale, [])
+                if pattern.fullmatch(copy)
+            ),
+            None,
+        )
 
     def terms_in(self, text: str, locales: Sequence[str]) -> tuple[GlossaryTerm, ...]:
         copy = NON_COPY.sub("\0", unicodedata.normalize("NFC", text))
@@ -182,13 +189,14 @@ def _wordlist_entries(guide: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _source_pattern(source: str) -> re.Pattern[str]:
-    words = unicodedata.normalize("NFC", source).split()
-    as_spaced = r"\s*".join(re.escape(word) for word in words)
-    # A space the term does not have may also join two unrelated words ("필수 영양" holds "수영"),
-    # so such a match must start at the beginning of a word.
-    respaced = r"\s*".join(re.escape(character) for character in "".join(words))
+    words = _normalize(source).split()
     end = rf"(?!{_LATIN_CHARACTER})" if re.search(rf"{_LATIN_CHARACTER}\Z", words[-1]) else ""
-    return re.compile(rf"{_latin_start(words[0])}(?:{as_spaced}|(?<!\w){respaced}){end}")
+    return re.compile(_latin_start(words[0]) + r"\s*".join(map(re.escape, words)) + end)
+
+
+def _match_order(source: str) -> tuple[int, int]:
+    spaces = source.count(" ")
+    return spaces - len(source), spaces
 
 
 def _latin_start(text: str) -> str:
@@ -199,5 +207,5 @@ def _contains(text: str, part: str) -> bool:
     return part.casefold() in text.casefold()
 
 
-def _compact(text: str) -> str:
-    return "".join(unicodedata.normalize("NFC", text).split())
+def _normalize(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFC", text).split())
