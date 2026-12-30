@@ -131,12 +131,10 @@ class DittoGlossary:
 
 
 def glossary_problems(translation: str, terms: Sequence[GlossaryTerm]) -> list[str]:
-    problems = [
-        f'must contain "{term.term}" exactly as written'
-        for term in terms
-        if term.term not in translation
-    ]
     copy = NON_COPY.sub("\0", translation)
+    problems = [
+        f'must contain "{term.term}" exactly as written' for term in terms if term.term not in copy
+    ]
     for wording in dict.fromkeys(wording for term in terms for wording in term.disallowed):
         if any(_contains(term.term, wording) for term in terms):
             continue

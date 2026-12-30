@@ -354,6 +354,13 @@ def test_english_source_is_translated_without_the_glossary(settings: Settings) -
         ),
         ("Open the Reading log and the reading records", ['must not contain "Reading record"']),
         ("Open the Reading log in Spreading records", []),
+        (
+            '<a title="Reading log">Open</a> the journal',
+            [
+                'must contain "Reading log" exactly as written',
+                "must keep every placeholder and tag of the source unchanged",
+            ],
+        ),
     ],
 )
 def test_glossary_rules_are_checked_and_corrected_once(
@@ -397,12 +404,24 @@ def test_glossary_rules_are_checked_and_corrected_once(
             "Read {n, plural, one {# book} other {# books}}",
             [],
         ),
+        (
+            "{n, plural, other {# 권}} 읽음",
+            "Read {m, plural, other {# books}}",
+            ["must keep every placeholder and tag of the source unchanged"],
+        ),
+        (
+            "%1$s 읽음",
+            "Read %1$d",
+            ["must keep every placeholder and tag of the source unchanged"],
+        ),
         ("100%로 달성", "Reached 100%", []),
         ("목표 달성", "Goal reached.", ["must not end with a period, because the source does not"]),
         ("目標 達成", "目標達成。", ["must not end with a period, because the source does not"]),
         ("목표 달성!", "Goal reached.", []),
         ("7일 중 3일", "3 of 7 days", []),
         ("7일 중 3일", "3 days", ["must contain every number of the source: 7"]),
+        ("7일 중 3일", "3 of 17 days", ["must contain every number of the source: 7"]),
+        ("09:30 시작", "Starts at 9:30", []),
         ("12월 25일", "December 25", []),
         ("10000원", "10,000 won", []),
         ("1만원", "10,000 won", []),

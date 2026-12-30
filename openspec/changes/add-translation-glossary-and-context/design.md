@@ -49,8 +49,10 @@ path knows only the webhook payload.
   similar phrases in other items.
 - **Format checks.** Shorter copy made the model drop line breaks and numbers and
   add periods, although the prompt forbids it. These rules can be checked
-  without judging the wording, so they are part of the check. Month numbers are
-  skipped, because English writes them as names. Korean text
+  without judging the wording, so they are part of the check. Month numbers and
+  numbers before `만`, `억`, or `천` are skipped, because a translation writes them
+  differently. Copy inside ICU branches is not checked: Ditto text uses
+  `{{variables}}`, and finding that copy needs a message parser. Korean text
   left in another language is found the same way. Lost conditions and changed
   time ranges cannot be checked this way; only the prompt covers them.
 - **Check and correction.** Each item and locale is checked separately, and only
