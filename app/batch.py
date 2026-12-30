@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
 from app.config import Settings
-from app.ditto import DittoBatchUpdateClient, PermanentDittoApiError
+from app.ditto import DittoBatchUpdateClient, DittoTextItem, PermanentDittoApiError
 from app.queue import FlushScheduler, PendingTranslation, TranslationQueueStore
 from app.retry import retry_call
 from app.source_locale import detect_base_text_locale, target_locales_for
@@ -80,10 +80,15 @@ class BatchTranslationWorker:
         try:
             self._store.clear_flush_scheduled(project_id)
             items = self._store.pending(project_id)[: self._settings.flush_max_items]
+            text_items = self._project_text_items(project_id) if items else {}
             for source_locale, chunk in self._locale_chunks(items):
                 if self._clock() - started_at > self._settings.flush_time_budget_seconds:
                     break
-                outcome = self._process_chunk(project_id, source_locale, chunk)
+                outcome = (
+                    self._defer(project_id, chunk)
+                    if text_items is None
+                    else self._process_chunk(project_id, source_locale, chunk, text_items)
+                )
                 totals = _ChunkOutcome(
                     translated=totals.translated + outcome.translated,
                     deferred=totals.deferred + outcome.deferred,
@@ -135,6 +140,31 @@ class BatchTranslationWorker:
             remaining=remaining,
         )
 
+    def _project_text_items(self, project_id: str) -> dict[str, DittoTextItem] | None:
+        variant_ids = tuple(
+            variant_id
+            for locale in self._settings.supported_locales
+            if (variant_id := self._settings.variant_id_for_locale(locale)) is not None
+        )
+        try:
+            items = retry_call(
+                lambda: self._ditto_client.list_project_text_items(
+                    project_id=project_id, variant_ids=variant_ids
+                ),
+                attempts=self._settings.ditto_retry_attempts,
+                initial_delay_seconds=self._settings.ditto_retry_initial_delay_seconds,
+                backoff_multiplier=self._settings.retry_backoff_multiplier,
+                max_delay_seconds=self._settings.retry_max_delay_seconds,
+                sleep_func=self._sleep,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Reading Ditto text items failed; deferring the flush",
+                extra={"project_id": project_id, "error_type": exc.__class__.__name__},
+            )
+            return None
+        return {item.developer_id: item for item in items}
+
     def _locale_chunks(
         self,
         items: Sequence[PendingTranslation],
@@ -154,6 +184,7 @@ class BatchTranslationWorker:
         project_id: str,
         source_locale: str,
         chunk: Sequence[PendingTranslation],
+        text_items: Mapping[str, DittoTextItem],
     ) -> _ChunkOutcome:
         target_locales = target_locales_for(source_locale, self._settings)
         texts = {item.developer_id: item.text for item in chunk}

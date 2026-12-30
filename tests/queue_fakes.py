@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from app.ditto import DittoTextItem
 from app.queue import PendingTranslation, decode_pending, encode_pending, next_attempt_payload
 
 
@@ -119,6 +120,21 @@ class FakeBatchDittoClient:
     writes: list[tuple[str | None, list[tuple[str, str]]]] = field(default_factory=list)
     permanent_ids: set[str] = field(default_factory=set)
     transient_failures: int = 0
+    items: list[DittoTextItem] = field(default_factory=list)
+    listing_failures: int = 0
+    listings: list[tuple[str, ...]] = field(default_factory=list)
+
+    def list_project_text_items(
+        self,
+        *,
+        project_id: str,
+        variant_ids: Sequence[str],
+    ) -> list[DittoTextItem]:
+        self.listings.append(tuple(variant_ids))
+        if self.listing_failures:
+            self.listing_failures -= 1
+            raise RuntimeError("Ditto 503")
+        return list(self.items)
 
     def update_text_items(
         self,

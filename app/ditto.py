@@ -23,6 +23,10 @@ class DittoTextItem:
     component_id: str | None
     variant_texts: dict[str, str] = field(default_factory=dict)
     block_name: str | None = None
+    notes: str | None = None
+    character_limit: int | None = None
+    variant_statuses: dict[str, str] = field(default_factory=dict)
+    variant_character_limits: dict[str, int] = field(default_factory=dict)
 
 
 class DittoDeveloperIdClient(Protocol):
@@ -56,6 +60,13 @@ class DittoUpdateClient(Protocol):
 
 
 class DittoBatchUpdateClient(Protocol):
+    def list_project_text_items(
+        self,
+        *,
+        project_id: str,
+        variant_ids: Sequence[str],
+    ) -> list[DittoTextItem]: ...
+
     def update_text_items(
         self,
         *,
@@ -239,16 +250,21 @@ class DittoApiClient:
                 internal_id=_internal_text_item_id(row.get("url")),
                 text=str(row.get("text") or ""),
                 component_id=component_id if isinstance(component_id, str) else None,
-                block_name=block_name
-                if isinstance(block_name := row.get("blockName"), str)
-                else None,
+                block_name=_optional_text(row.get("blockName")),
+                notes=_optional_text(row.get("notes")),
+                character_limit=_character_limit(row.get("characterLimit")),
             )
 
         for row in variant_rows:
             item = items.get(str(row.get("id")))
             variant_id = row.get("variantId")
-            if item is not None and isinstance(variant_id, str):
-                item.variant_texts.setdefault(variant_id, str(row.get("text") or ""))
+            if item is None or not isinstance(variant_id, str) or variant_id in item.variant_texts:
+                continue
+            item.variant_texts[variant_id] = str(row.get("text") or "")
+            if status := _optional_text(row.get("status")):
+                item.variant_statuses[variant_id] = status
+            if limit := _character_limit(row.get("characterLimit")):
+                item.variant_character_limits[variant_id] = limit
         return list(items.values())
 
     def list_workspace_developer_ids(self) -> set[str]:
@@ -326,6 +342,14 @@ class DittoApiClient:
     def _require_token(self) -> None:
         if not self._api_token:
             raise DittoApiError("DITTO_API_TOKEN is required to call the Ditto API")
+
+
+def _optional_text(value: object) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _character_limit(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
 def _internal_text_item_id(url: object) -> str | None:

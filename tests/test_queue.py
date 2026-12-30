@@ -329,6 +329,30 @@ def test_transient_ditto_failure_defers_items(settings: Settings) -> None:
     assert scheduler.calls == [(PROJECT, settings.flush_retry_delay_seconds)]
 
 
+def test_flush_reads_the_project_text_items_once(settings: Settings) -> None:
+    store, scheduler = InMemoryQueueStore(), FakeScheduler()
+    seed(store, ("a", "가"), ("b", "나"), ("c", "다"))
+    worker, _, ditto = make_worker(settings, store, scheduler)
+
+    worker.flush(PROJECT)
+
+    assert ditto.listings == [("ko", "en", "ja")]
+
+
+def test_unreadable_text_items_defer_the_flush_without_writing(settings: Settings) -> None:
+    store, scheduler = InMemoryQueueStore(), FakeScheduler()
+    seed(store, ("a", "가"))
+    ditto = FakeBatchDittoClient(listing_failures=settings.ditto_retry_attempts)
+    worker, translator, _ = make_worker(settings, store, scheduler, ditto=ditto)
+
+    result = worker.flush(PROJECT)
+
+    assert result.deferred == 1
+    assert translator.calls == []
+    assert ditto.writes == []
+    assert scheduler.calls == [(PROJECT, settings.flush_retry_delay_seconds)]
+
+
 def test_locked_flush_reschedules_itself(settings: Settings) -> None:
     store, scheduler = InMemoryQueueStore(), FakeScheduler()
     seed(store, ("a", "가"))

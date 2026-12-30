@@ -330,6 +330,37 @@ def test_ditto_client_lists_items_with_internal_ids_and_variants() -> None:
     assert requests[1].url.params["cursor"] == "next"
 
 
+def test_ditto_client_reads_context_and_review_fields() -> None:
+    base = {"id": "hom-1", "text": "홈", "variantId": None, "blockName": "Home"}
+    variant = {"id": "hom-1", "variantId": "en"}
+    rows = [
+        {**base, "notes": "Tab label", "characterLimit": 12},
+        {**variant, "text": "Home", "status": "FINAL", "characterLimit": 8},
+        {**variant, "text": "Homes", "status": "WIP", "characterLimit": 5},
+        {
+            "id": "geongang-2",
+            "text": "건강",
+            "variantId": None,
+            "notes": " ",
+            "characterLimit": None,
+        },
+    ]
+    client = DittoApiClient(
+        base_url="https://api.example.test/v2",
+        api_token="ditto-token",
+        force_variant_creation=False,
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"data": rows})),
+    )
+
+    home, health = client.list_project_text_items(project_id="app", variant_ids=["en"])
+
+    assert (home.block_name, home.notes, home.character_limit) == ("Home", "Tab label", 12)
+    assert home.variant_texts == {"en": "Home"}
+    assert home.variant_statuses == {"en": "FINAL"}
+    assert home.variant_character_limits == {"en": 8}
+    assert (health.notes, health.character_limit, health.variant_statuses) == (None, None, {})
+
+
 def test_ditto_client_renames_developer_ids() -> None:
     requests: list[httpx.Request] = []
 
