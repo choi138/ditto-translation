@@ -21,6 +21,18 @@ Python FastAPI service for translating Ditto text changes through the Gemini API
 - Edits to an `en`, `ja`, or `ko` variant stay in that variant and are not
   translated into other locales.
 - The base text is never overwritten.
+- Translations that a person reviewed keep their text. The Ditto status of the
+  `en` or `ja` variant decides:
+
+  | Status | Meaning | When the source text changes |
+  | --- | --- | --- |
+  | `FINAL` | A person approved the text. | Text is kept, status becomes `WIP`. |
+  | `WIP` | A person is working on it, or the source of an approved text changed. | Text is kept. |
+  | `REVIEW` | Machine translation waiting for review. | Text is replaced. |
+  | `NONE` | No review yet. | Text is replaced, status becomes `REVIEW`. |
+
+  After you edit a translation by hand, set its status to `FINAL` or `WIP`;
+  otherwise the next source change replaces it. Blank variants are always filled.
 - Webhook request IDs are stored in SQLite for idempotency.
 - Failed events are marked retryable so Ditto delivery retries can run again.
 - Self-generated Ditto updates are remembered briefly and skipped when Ditto echoes

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -122,6 +123,8 @@ class FakeBatchTranslator:
 @dataclass
 class FakeBatchDittoClient:
     writes: list[tuple[str | None, list[tuple[str, str]]]] = field(default_factory=list)
+    status_writes: list[tuple[str | None, str, list[str]]] = field(default_factory=list)
+    unavailable: set[tuple[str | None, str | None]] = field(default_factory=set)
     permanent_ids: set[str] = field(default_factory=set)
     transient_failures: int = 0
     items: list[DittoTextItem] = field(default_factory=list)
@@ -138,20 +141,39 @@ class FakeBatchDittoClient:
         if self.listing_failures:
             self.listing_failures -= 1
             raise RuntimeError("Ditto 503")
-        return list(self.items)
+        return copy.deepcopy(self.items)
 
     def update_text_items(
         self,
         *,
         project_id: str,
         variant_id: str | None,
-        updates: Sequence[tuple[str, str]],
+        updates: Sequence[tuple[str, str | None]],
+        status: str | None = None,
     ) -> None:
         from app.ditto import PermanentDittoApiError
 
         if self.transient_failures:
             self.transient_failures -= 1
             raise RuntimeError("Ditto 503")
+        if (variant_id, status) in self.unavailable:
+            raise RuntimeError("Ditto 503")
         if any(developer_id in self.permanent_ids for developer_id, _ in updates):
             raise PermanentDittoApiError("Ditto 404")
-        self.writes.append((variant_id, list(updates)))
+        texts = [(developer_id, text) for developer_id, text in updates if text is not None]
+        if texts:
+            self.writes.append((variant_id, texts))
+        if status is not None:
+            self.status_writes.append(
+                (variant_id, status, [developer_id for developer_id, _ in updates])
+            )
+        if variant_id is None:
+            return
+        items = {item.developer_id: item for item in self.items}
+        for developer_id, text in updates:
+            if (item := items.get(developer_id)) is None:
+                continue
+            if text is not None:
+                item.variant_texts[variant_id] = text
+            if status is not None:
+                item.variant_statuses[variant_id] = status

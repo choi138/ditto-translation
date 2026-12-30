@@ -48,6 +48,13 @@ class DittoDeveloperIdClient(Protocol):
 
 
 class DittoUpdateClient(Protocol):
+    def list_project_text_items(
+        self,
+        *,
+        project_id: str,
+        variant_ids: Sequence[str],
+    ) -> list[DittoTextItem]: ...
+
     def update_text_item(
         self,
         *,
@@ -55,7 +62,8 @@ class DittoUpdateClient(Protocol):
         developer_id: str,
         locale: str,
         variant_id: str | None,
-        text: str,
+        text: str | None,
+        status: str | None = None,
     ) -> None: ...
 
 
@@ -72,7 +80,8 @@ class DittoBatchUpdateClient(Protocol):
         *,
         project_id: str,
         variant_id: str | None,
-        updates: Sequence[tuple[str, str]],
+        updates: Sequence[tuple[str, str | None]],
+        status: str | None = None,
     ) -> None: ...
 
 
@@ -109,33 +118,24 @@ class DittoApiClient:
         developer_id: str,
         locale: str,
         variant_id: str | None,
-        text: str,
+        text: str | None,
+        status: str | None = None,
     ) -> None:
         if not self._api_token:
             raise DittoApiError("DITTO_API_TOKEN is required to update Ditto text items")
 
-        payload: dict[str, object] = {
-            "projectId": project_id,
-            "updates": [
-                {
-                    "developerId": developer_id,
-                    "text": text,
-                }
-            ],
-        }
-        if variant_id is not None:
-            payload["variantId"] = variant_id
-            if self._force_variant_creation:
-                payload["forceVariantCreation"] = True
+        payload = self._update_payload(project_id, variant_id, [(developer_id, text)], status)
+        force_variant_creation = "forceVariantCreation" in payload
 
         logger.info(
             "Updating Ditto text item project=%s developer_id=%s locale=%s "
-            "variant_id=%s force_variant_creation=%s",
+            "variant_id=%s status=%s force_variant_creation=%s",
             project_id,
             developer_id,
             locale,
             variant_id,
-            self._force_variant_creation,
+            status,
+            force_variant_creation,
         )
         response = self._client.patch(
             "textItems",
@@ -155,11 +155,11 @@ class DittoApiClient:
             developer_id,
             locale,
             variant_id,
-            self._force_variant_creation,
+            force_variant_creation,
             response.status_code,
             _safe_response_excerpt(
                 response.text,
-                sensitive_values=(text, self._api_token),
+                sensitive_values=(text or "", self._api_token),
             ),
         )
         raise error_type(
@@ -173,25 +173,16 @@ class DittoApiClient:
         *,
         project_id: str,
         variant_id: str | None,
-        updates: Sequence[tuple[str, str]],
+        updates: Sequence[tuple[str, str | None]],
+        status: str | None = None,
     ) -> None:
         self._require_token()
         for start in range(0, len(updates), RENAME_BATCH_SIZE):
             batch = updates[start : start + RENAME_BATCH_SIZE]
-            payload: dict[str, object] = {
-                "projectId": project_id,
-                "updates": [
-                    {"developerId": developer_id, "text": text} for developer_id, text in batch
-                ],
-            }
-            if variant_id is not None:
-                payload["variantId"] = variant_id
-                if self._force_variant_creation:
-                    payload["forceVariantCreation"] = True
             response = self._client.patch(
                 "textItems",
                 headers={"Authorization": self._api_token.strip()},
-                json=payload,
+                json=self._update_payload(project_id, variant_id, batch, status),
             )
             if 200 <= response.status_code < 300:
                 continue
@@ -209,7 +200,7 @@ class DittoApiClient:
                 response.status_code,
                 _safe_response_excerpt(
                     response.text,
-                    sensitive_values=(self._api_token, *(text for _, text in batch)),
+                    sensitive_values=(self._api_token, *(text or "" for _, text in batch)),
                 ),
             )
             raise error_type(
@@ -329,6 +320,30 @@ class DittoApiClient:
                 "Ditto developer ID rename failed "
                 f"for project={project_id}: status_code={response.status_code}"
             )
+
+    def _update_payload(
+        self,
+        project_id: str,
+        variant_id: str | None,
+        updates: Sequence[tuple[str, str | None]],
+        status: str | None,
+    ) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "projectId": project_id,
+            "updates": [
+                {
+                    "developerId": developer_id,
+                    **({"text": text} if text is not None else {}),
+                    **({"status": status} if status is not None else {}),
+                }
+                for developer_id, text in updates
+            ],
+        }
+        if variant_id is not None:
+            payload["variantId"] = variant_id
+            if self._force_variant_creation and all(text is not None for _, text in updates):
+                payload["forceVariantCreation"] = True
+        return payload
 
     def _list_text_item_rows(self, params: dict[str, str]) -> list[dict[str, Any]]:
         self._require_token()

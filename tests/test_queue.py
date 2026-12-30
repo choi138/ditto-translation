@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 import app.main as main_module
 from app.batch import BatchTranslationWorker, FlushResult
 from app.config import Settings
+from app.ditto import DittoTextItem
 from app.models import ProcessOutcome, ProcessResult
 from app.queue import (
     QStashFlushScheduler,
@@ -58,6 +59,9 @@ def make_service(
             raise AssertionError("queued webhooks must not translate inline")
 
     class UnusedDitto:
+        def list_project_text_items(self, **_: object) -> list[DittoTextItem]:
+            raise AssertionError("queued webhooks must not read text items inline")
+
         def update_text_item(self, **_: object) -> None:
             raise AssertionError("queued webhooks must not write inline")
 

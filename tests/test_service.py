@@ -5,6 +5,8 @@ import json
 import logging
 import sqlite3
 import time
+from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +18,7 @@ from app.config import Settings
 from app.ditto import (
     DittoApiClient,
     DittoApiError,
+    DittoTextItem,
     DittoUpdateClient,
     PermanentDittoApiError,
 )
@@ -33,6 +36,7 @@ class DittoUpdate:
     locale: str
     variant_id: str | None
     text: str
+    status: str | None = None
 
 
 class FakeTranslator(Translator):
@@ -57,9 +61,26 @@ class FakeTranslator(Translator):
 class FakeDittoClient(DittoUpdateClient):
     def __init__(self) -> None:
         self.updates: list[DittoUpdate] = []
+        self.status_only_updates: list[tuple[str, str | None]] = []
+        self.items: list[DittoTextItem] = []
+        self.listings: list[tuple[str, tuple[str, ...]]] = []
+        self.listing_failures_remaining = 0
         self.attempts = 0
         self.failures_remaining = 0
+        self.fail_locale: str | None = None
         self.permanent_failure = False
+
+    def list_project_text_items(
+        self,
+        *,
+        project_id: str,
+        variant_ids: Sequence[str],
+    ) -> list[DittoTextItem]:
+        self.listings.append((project_id, tuple(variant_ids)))
+        if self.listing_failures_remaining:
+            self.listing_failures_remaining -= 1
+            raise DittoApiError("Ditto text item listing failed: status_code=503")
+        return deepcopy(self.items)
 
     def update_text_item(
         self,
@@ -68,23 +89,37 @@ class FakeDittoClient(DittoUpdateClient):
         developer_id: str,
         locale: str,
         variant_id: str | None,
-        text: str,
+        text: str | None,
+        status: str | None = None,
     ) -> None:
         self.attempts += 1
         if self.permanent_failure:
             raise PermanentDittoApiError("permanent Ditto failure status_code=400")
+        if locale == self.fail_locale:
+            raise RuntimeError("temporary Ditto failure")
         if self.failures_remaining:
             self.failures_remaining -= 1
             raise RuntimeError("temporary Ditto failure")
-        self.updates.append(
-            DittoUpdate(
-                project_id=project_id,
-                developer_id=developer_id,
-                locale=locale,
-                variant_id=variant_id,
-                text=text,
+        if text is None:
+            self.status_only_updates.append((locale, status))
+        else:
+            self.updates.append(
+                DittoUpdate(
+                    project_id=project_id,
+                    developer_id=developer_id,
+                    locale=locale,
+                    variant_id=variant_id,
+                    text=text,
+                    status=status,
+                )
             )
-        )
+        for item in self.items:
+            if item.developer_id != developer_id or variant_id is None:
+                continue
+            if text is not None:
+                item.variant_texts[variant_id] = text
+            if status is not None:
+                item.variant_statuses[variant_id] = status
 
 
 @pytest.fixture
@@ -189,6 +224,164 @@ def test_english_base_text_keeps_the_korean_variant(
         ("en", "en", "Get started"),
         ("ja", "ja", "Get started [ja]"),
     ]
+
+
+def reviewed_item(
+    en: tuple[str, str], ja: tuple[str, str] | None = None, *, source: str = "저장"
+) -> DittoTextItem:
+    variants = {"en": en} | ({"ja": ja} if ja else {})
+    return DittoTextItem(
+        developer_id="welcome-title",
+        internal_id=None,
+        text=source,
+        component_id=None,
+        variant_texts={"ko": source} | {locale: text for locale, (text, _) in variants.items()},
+        variant_statuses={locale: status for locale, (_, status) in variants.items()},
+    )
+
+
+@pytest.mark.parametrize("status", ["FINAL", "WIP"])
+def test_reviewed_translation_is_kept_while_other_targets_are_written(
+    service: DittoTranslationService,
+    fakes: tuple[FakeTranslator, FakeDittoClient],
+    signing_key: str,
+    status: str,
+) -> None:
+    translator, ditto = fakes
+    ditto.items = [reviewed_item(("Save", status))]
+
+    result = process(service, base_payload(text_after="저장하기"), signing_key, "req-reviewed")
+
+    assert result.outcome == ProcessOutcome.PROCESSED
+    assert result.updated_locales == ("ko", "ja")
+    assert ditto.listings == [("app", ("ko", "en", "ja"))]
+    assert translator.calls == [("ko", ("ja",), "저장하기")]
+    assert [(update.locale, update.text, update.status) for update in ditto.updates] == [
+        ("ko", "저장하기", None),
+        ("ja", "저장하기 [ja]", "REVIEW"),
+    ]
+    assert ditto.status_only_updates == ([("en", "WIP")] if status == "FINAL" else [])
+
+
+def test_fully_reviewed_item_syncs_the_source_without_translation(
+    service: DittoTranslationService,
+    fakes: tuple[FakeTranslator, FakeDittoClient],
+    signing_key: str,
+) -> None:
+    translator, ditto = fakes
+    ditto.items = [reviewed_item(("Save", "FINAL"), ("保存", "FINAL"))]
+
+    result = process(service, base_payload(text_after="저장하기"), signing_key, "req-all-reviewed")
+
+    assert result.outcome == ProcessOutcome.PROCESSED
+    assert result.updated_locales == ("ko",)
+    assert translator.calls == []
+    assert [(update.locale, update.text) for update in ditto.updates] == [("ko", "저장하기")]
+    assert ditto.status_only_updates == [("en", "WIP"), ("ja", "WIP")]
+
+
+def test_second_base_change_still_keeps_the_reviewed_translation(
+    service: DittoTranslationService,
+    fakes: tuple[FakeTranslator, FakeDittoClient],
+    signing_key: str,
+) -> None:
+    _, ditto = fakes
+    ditto.items = [reviewed_item(("Save", "FINAL"))]
+
+    process(service, base_payload(text_after="저장하기"), signing_key, "req-first-change")
+    process(service, base_payload(text_after="지금 저장하기"), signing_key, "req-second-change")
+
+    assert ditto.items[0].variant_texts == {
+        "ko": "지금 저장하기",
+        "en": "Save",
+        "ja": "지금 저장하기 [ja]",
+    }
+    assert ditto.items[0].variant_statuses == {"en": "WIP", "ja": "REVIEW"}
+
+
+def test_unchanged_base_text_leaves_the_approval(
+    service: DittoTranslationService,
+    fakes: tuple[FakeTranslator, FakeDittoClient],
+    signing_key: str,
+) -> None:
+    _, ditto = fakes
+    ditto.items = [reviewed_item(("Save", "FINAL"))]
+
+    process(service, base_payload(text_after="저장"), signing_key, "req-unchanged")
+
+    assert ditto.items[0].variant_texts["en"] == "Save"
+    assert ditto.items[0].variant_statuses == {"en": "FINAL", "ja": "REVIEW"}
+
+
+def test_unreadable_text_items_fail_the_event_without_writing(
+    settings: Settings,
+    service: DittoTranslationService,
+    fakes: tuple[FakeTranslator, FakeDittoClient],
+    signing_key: str,
+) -> None:
+    translator, ditto = fakes
+    ditto.items = [reviewed_item(("Save", "FINAL"))]
+    ditto.listing_failures_remaining = settings.ditto_retry_attempts
+    payload = base_payload(text_after="저장하기")
+
+    with pytest.raises(DittoApiError):
+        process(service, payload, signing_key, "req-unreadable")
+
+    assert translator.calls == []
+    assert ditto.attempts == 0
+
+    result = process(service, payload, signing_key, "req-unreadable")
+
+    assert result.outcome == ProcessOutcome.PROCESSED
+    assert ditto.items[0].variant_texts["en"] == "Save"
+
+
+def test_redelivery_marks_the_approval_when_the_first_mark_failed(
+    service: DittoTranslationService,
+    fakes: tuple[FakeTranslator, FakeDittoClient],
+    signing_key: str,
+) -> None:
+    _, ditto = fakes
+    ditto.items = [reviewed_item(("Save", "FINAL"))]
+    ditto.fail_locale = "en"
+    payload = base_payload(text_after="저장하기")
+
+    with pytest.raises(RuntimeError):
+        process(service, payload, signing_key, "req-mark-retry")
+
+    assert ditto.updates == []
+
+    ditto.fail_locale = None
+    process(service, payload, signing_key, "req-mark-retry")
+
+    assert ditto.items[0].variant_texts["en"] == "Save"
+    assert ditto.items[0].variant_statuses["en"] == "WIP"
+
+
+def test_reviewed_translation_is_not_remembered_as_self_generated(
+    service: DittoTranslationService,
+    fakes: tuple[FakeTranslator, FakeDittoClient],
+    signing_key: str,
+) -> None:
+    _, ditto = fakes
+    ditto.items = [reviewed_item(("Save", "FINAL"))]
+    process(service, base_payload(text_after="저장하기"), signing_key, "req-mark")
+
+    edits = {
+        text: process(
+            service,
+            variant_payload(variant_id="en", text_after=text),
+            signing_key,
+            f"req-edit-{index}",
+        )
+        for index, text in enumerate(("Save", "저장하기 [en]"))
+    }
+    echo = process(
+        service, variant_payload(variant_id="ja", text_after="저장하기 [ja]"), signing_key, "req-ja"
+    )
+
+    assert {result.reason for result in edits.values()} == {"variant text change is not propagated"}
+    assert echo.reason == "self-generated update"
 
 
 def test_processed_event_logs_stage_durations(
@@ -464,8 +657,9 @@ def test_outbound_marker_exists_before_ditto_update(
     translator, _ = fakes
     store = TranslationStore(settings.sqlite_path)
 
-    class EchoCheckingDittoClient(DittoUpdateClient):
+    class EchoCheckingDittoClient(FakeDittoClient):
         def __init__(self) -> None:
+            super().__init__()
             self.marker_seen: list[bool] = []
 
         def update_text_item(
@@ -475,8 +669,10 @@ def test_outbound_marker_exists_before_ditto_update(
             developer_id: str,
             locale: str,
             variant_id: str | None,
-            text: str,
+            text: str | None,
+            status: str | None = None,
         ) -> None:
+            assert text is not None
             self.marker_seen.append(
                 store.consume_outbound_update(
                     project_id=project_id,
@@ -586,36 +782,9 @@ def test_source_variant_marker_is_preserved_when_later_target_update_fails(
     fakes: tuple[FakeTranslator, FakeDittoClient],
     signing_key: str,
 ) -> None:
-    translator, _ = fakes
+    translator, ditto = fakes
+    ditto.fail_locale = "ja"
     store = TranslationStore(settings.sqlite_path)
-
-    class FailingLaterTargetDittoClient(DittoUpdateClient):
-        def __init__(self) -> None:
-            self.fail_locale: str | None = "ja"
-            self.updates: list[DittoUpdate] = []
-
-        def update_text_item(
-            self,
-            *,
-            project_id: str,
-            developer_id: str,
-            locale: str,
-            variant_id: str | None,
-            text: str,
-        ) -> None:
-            if locale == self.fail_locale:
-                raise RuntimeError("temporary Ditto failure")
-            self.updates.append(
-                DittoUpdate(
-                    project_id=project_id,
-                    developer_id=developer_id,
-                    locale=locale,
-                    variant_id=variant_id,
-                    text=text,
-                )
-            )
-
-    ditto = FailingLaterTargetDittoClient()
     service = DittoTranslationService(
         settings=settings,
         store=store,
@@ -975,6 +1144,74 @@ def test_ditto_api_client_includes_project_id_in_update_payload() -> None:
     }
 
 
+def test_ditto_api_client_sends_the_status_with_the_text() -> None:
+    requests: list[httpx.Request] = []
+    client = recording_client(requests)
+
+    client.update_text_item(
+        project_id="app",
+        developer_id="welcome-title",
+        locale="en",
+        variant_id="en",
+        text="Hello",
+        status="REVIEW",
+    )
+    client.update_text_items(
+        project_id="app",
+        variant_id="en",
+        updates=[("welcome-title", "Hello"), ("bye-title", "Bye")],
+        status="REVIEW",
+    )
+
+    assert [json.loads(request.content) for request in requests] == [
+        {
+            "projectId": "app",
+            "variantId": "en",
+            "forceVariantCreation": True,
+            "updates": [{"developerId": "welcome-title", "text": "Hello", "status": "REVIEW"}],
+        },
+        {
+            "projectId": "app",
+            "variantId": "en",
+            "forceVariantCreation": True,
+            "updates": [
+                {"developerId": "welcome-title", "text": "Hello", "status": "REVIEW"},
+                {"developerId": "bye-title", "text": "Bye", "status": "REVIEW"},
+            ],
+        },
+    ]
+
+
+def test_ditto_api_client_status_only_updates_never_create_variants() -> None:
+    requests: list[httpx.Request] = []
+    client = recording_client(requests)
+
+    client.update_text_item(
+        project_id="app",
+        developer_id="welcome-title",
+        locale="en",
+        variant_id="en",
+        text=None,
+        status="WIP",
+    )
+    client.update_text_items(
+        project_id="app",
+        variant_id="en",
+        updates=[(f"item-{index}", None) for index in range(101)],
+        status="WIP",
+    )
+
+    payloads = [json.loads(request.content) for request in requests]
+    assert payloads[0] == {
+        "projectId": "app",
+        "variantId": "en",
+        "updates": [{"developerId": "welcome-title", "status": "WIP"}],
+    }
+    assert [len(payload["updates"]) for payload in payloads] == [1, 100, 1]
+    assert not any("forceVariantCreation" in payload for payload in payloads)
+    assert not any("text" in update for payload in payloads for update in payload["updates"])
+
+
 def test_ditto_api_client_sends_configured_authorization_value_verbatim() -> None:
     requests: list[httpx.Request] = []
 
@@ -1116,6 +1353,19 @@ def test_ditto_api_client_treats_rate_limits_as_retryable() -> None:
         )
 
     assert not isinstance(exc_info.value, PermanentDittoApiError)
+
+
+def recording_client(requests: list[httpx.Request]) -> DittoApiClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    return DittoApiClient(
+        base_url="https://api.example.test/v2",
+        api_token="test-token",
+        force_variant_creation=True,
+        transport=httpx.MockTransport(handler),
+    )
 
 
 def process(
