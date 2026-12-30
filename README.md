@@ -21,18 +21,24 @@ Python FastAPI service for translating Ditto text changes through the Gemini API
 - Edits to an `en`, `ja`, or `ko` variant stay in that variant and are not
   translated into other locales.
 - The base text is never overwritten.
-- Translations that a person reviewed keep their text. The Ditto status of the
-  `en` or `ja` variant decides:
+- Translations that a person edited keep their wording. The service remembers
+  which texts it wrote, so an edit needs no status change in Ditto, wherever it
+  was made. When the source text changes, Gemini changes only what is needed in
+  the edited text; the glossary still applies. Texts from before this record
+  existed are treated as edited.
+- The Ditto status of the `en` or `ja` variant can pin a text:
 
   | Status | Meaning | When the source text changes |
   | --- | --- | --- |
-  | `FINAL` | A person approved the text. | Text is kept, status becomes `WIP`. |
-  | `WIP` | A person is working on it, or the source of an approved text changed. | Text is kept. |
-  | `REVIEW` | Machine translation waiting for review. | Text is replaced. |
-  | `NONE` | No review yet. | Text is replaced, status becomes `REVIEW`. |
+  | `FINAL` | Nobody may change the text automatically. | Text is kept, status becomes `WIP`. |
+  | `WIP` | A person is working on it, or the source of a `FINAL` text changed. | Text is kept. |
+  | `REVIEW` | Written by the service, nobody checked it. | Text is updated. |
+  | `NONE` | No review yet. | Text is updated, status becomes `REVIEW`. |
 
-  After you edit a translation by hand, set its status to `FINAL` or `WIP`;
-  otherwise the next source change replaces it. Blank variants are always filled.
+  Use `FINAL` for copy such as billing or consent text. Blank variants are always
+  filled.
+- With the queue enabled, changes that Ditto did not deliver are found and
+  translated by a [periodic check](#missed-changes).
 - Webhook request IDs are stored in SQLite for idempotency.
 - Failed events are marked retryable so Ditto delivery retries can run again.
 - Self-generated Ditto updates are remembered briefly and skipped when Ditto echoes
@@ -197,6 +203,20 @@ Only Ditto-generated IDs (lowercase letters, digits, and hyphens) are renamed.
 Custom IDs, library-component items, and items outside the scanned Figma nodes
 are reported under `skipped`. Run this before developers adopt the old keys,
 because renamed IDs change the keys exported by `ditto pull`.
+
+## Missed changes
+
+With the queue enabled, QStash calls `POST /jobs/reconcile` every 30 minutes. The
+service compares each base text in the workspace with the one it processed last
+and queues the differences, so a lost webhook or a rename during a translation
+delays a translation instead of skipping it.
+
+- The first run only records the current texts. Items that were untranslated or
+  outdated before it stay as they are; use the backfill below for them.
+- The first flush after a deployment registers the schedule
+  `ditto-translation-reconcile` in QStash, so there is nothing to set up.
+- `RECONCILE_CRON` changes the interval, for example `0 * * * *`. An empty value
+  turns the check off.
 
 ## Backfill missing translations
 

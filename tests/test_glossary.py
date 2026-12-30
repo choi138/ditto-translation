@@ -784,9 +784,9 @@ def test_flush_defers_items_while_the_glossary_is_unavailable(settings: Settings
     api.status_code = 200
     assert worker.flush(PROJECT).translated == 1
     assert ditto.writes == [
-        ("ko", [("a", "독서 기록")]),
         ("en", [("a", "Reading log")]),
         ("ja", [("a", "読書記録")]),
+        ("ko", [("a", "독서 기록")]),
     ]
 
 
@@ -828,7 +828,7 @@ def test_synchronous_webhook_stays_retryable_while_the_glossary_is_unavailable(
     result = service.process_webhook(raw_body, headers)
 
     assert result.outcome == ProcessOutcome.PROCESSED
-    assert updates == [("ko", "독서 기록"), ("en", "Reading log"), ("ja", "読書記録")]
+    assert updates == [("en", "Reading log"), ("ja", "読書記録"), ("ko", "독서 기록")]
     assert models.calls == []
 
 

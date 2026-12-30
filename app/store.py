@@ -4,6 +4,7 @@ import hashlib
 import sqlite3
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from app.models import EventStart
@@ -191,8 +192,58 @@ class TranslationStore:
             )
             self._connection.commit()
 
+    def machine_fingerprints(
+        self, project_id: str, item_keys: Sequence[str], locales: Sequence[str]
+    ) -> dict[str, dict[str, str]]:
+        found: dict[str, dict[str, str]] = {}
+        with self._lock:
+            for item_key in item_keys:
+                for locale, value in self._connection.execute(
+                    """
+                    SELECT locale, fingerprint FROM machine_texts
+                    WHERE project_id = ? AND item_key = ?
+                    """,
+                    (project_id, item_key),
+                ):
+                    if locale in locales:
+                        found.setdefault(item_key, {})[locale] = value
+        return found
+
+    def save_machine_fingerprints(
+        self, project_id: str, fingerprints: Mapping[str, Mapping[str, str | None]]
+    ) -> None:
+        rows = [
+            (project_id, item_key, locale, value)
+            for item_key, by_locale in fingerprints.items()
+            for locale, value in by_locale.items()
+        ]
+        with self._lock:
+            self._connection.executemany(
+                "DELETE FROM machine_texts WHERE project_id = ? AND item_key = ? AND locale = ?",
+                [row[:3] for row in rows],
+            )
+            self._connection.executemany(
+                """
+                INSERT INTO machine_texts (project_id, item_key, locale, fingerprint)
+                VALUES (?, ?, ?, ?)
+                """,
+                [row for row in rows if row[3] is not None],
+            )
+            self._connection.commit()
+
     def _initialize(self) -> None:
         with self._lock:
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS machine_texts (
+                    project_id TEXT NOT NULL,
+                    item_key TEXT NOT NULL,
+                    locale TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    PRIMARY KEY (project_id, item_key, locale)
+                )
+                """
+            )
             self._connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS processed_events (

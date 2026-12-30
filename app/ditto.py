@@ -28,6 +28,11 @@ class DittoTextItem:
     variant_statuses: dict[str, str] = field(default_factory=dict)
     variant_character_limits: dict[str, int] = field(default_factory=dict)
 
+    @property
+    def record_key(self) -> str:
+        """The developer ID changes when an item is renamed, the internal ID does not."""
+        return self.internal_id or self.developer_id
+
 
 class DittoDeveloperIdClient(Protocol):
     def list_project_text_items(
@@ -45,6 +50,17 @@ class DittoDeveloperIdClient(Protocol):
         project_id: str,
         renames: Sequence[tuple[str, str]],
     ) -> None: ...
+
+
+class DittoWorkspaceClient(Protocol):
+    def list_workspace_text_items(self) -> dict[str, list[DittoTextItem]]: ...
+
+    def list_project_text_items(
+        self,
+        *,
+        project_id: str,
+        variant_ids: Sequence[str],
+    ) -> list[DittoTextItem]: ...
 
 
 class DittoUpdateClient(Protocol):
@@ -233,18 +249,7 @@ class DittoApiClient:
             if row.get("variantId") is not None:
                 variant_rows.append(row)
                 continue
-            if developer_id in items:
-                continue
-            component_id = row.get("componentId")
-            items[developer_id] = DittoTextItem(
-                developer_id=developer_id,
-                internal_id=_internal_text_item_id(row.get("url")),
-                text=str(row.get("text") or ""),
-                component_id=component_id if isinstance(component_id, str) else None,
-                block_name=_optional_text(row.get("blockName")),
-                notes=_optional_text(row.get("notes")),
-                character_limit=_character_limit(row.get("characterLimit")),
-            )
+            items.setdefault(developer_id, _text_item(developer_id, row))
 
         for row in variant_rows:
             item = items.get(str(row.get("id")))
@@ -257,6 +262,19 @@ class DittoApiClient:
             if limit := _character_limit(row.get("characterLimit")):
                 item.variant_character_limits[variant_id] = limit
         return list(items.values())
+
+    def list_workspace_text_items(self) -> dict[str, list[DittoTextItem]]:
+        projects: dict[str, list[DittoTextItem]] = {}
+        for row in self._list_text_item_rows({"includeUrl": "true"}):
+            developer_id = row.get("id")
+            project_id = row.get("projectId")
+            if (
+                isinstance(developer_id, str)
+                and isinstance(project_id, str)
+                and row.get("variantId") is None
+            ):
+                projects.setdefault(project_id, []).append(_text_item(developer_id, row))
+        return projects
 
     def list_workspace_developer_ids(self) -> set[str]:
         return {
@@ -375,6 +393,19 @@ class DittoApiClient:
     def _require_token(self) -> None:
         if not self._api_token:
             raise DittoApiError("DITTO_API_TOKEN is required to call the Ditto API")
+
+
+def _text_item(developer_id: str, row: dict[str, Any]) -> DittoTextItem:
+    component_id = row.get("componentId")
+    return DittoTextItem(
+        developer_id=developer_id,
+        internal_id=_internal_text_item_id(row.get("url")),
+        text=str(row.get("text") or ""),
+        component_id=component_id if isinstance(component_id, str) else None,
+        block_name=_optional_text(row.get("blockName")),
+        notes=_optional_text(row.get("notes")),
+        character_limit=_character_limit(row.get("characterLimit")),
+    )
 
 
 def _optional_text(value: object) -> str | None:

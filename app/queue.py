@@ -1,15 +1,24 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from qstash import QStash
 from upstash_redis import Redis
 
+from app.records import MachineTextRecords
+
 FLUSH_ENDPOINT_PATH = "/jobs/translate"
+RECONCILE_ENDPOINT_PATH = "/jobs/reconcile"
+RECONCILE_SCHEDULE_ID = "ditto-translation-reconcile"
+RECONCILE_SCHEDULE_REFRESH_SECONDS = 24 * 3600
+
+logger = logging.getLogger(__name__)
 
 _COMPARE_AND_DELETE_FIELD = """
 if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then
@@ -51,12 +60,14 @@ class PendingTranslation:
     raw: str
 
 
-class TranslationQueueStore(Protocol):
+class TranslationQueueStore(MachineTextRecords, Protocol):
     def claim_event(self, event_key: str, *, ttl_seconds: int) -> bool: ...
 
     def release_event(self, event_key: str) -> None: ...
 
     def enqueue(self, project_id: str, developer_id: str, text: str) -> None: ...
+
+    def enqueue_if_absent(self, project_id: str, developer_id: str, text: str) -> bool: ...
 
     def pending(self, project_id: str) -> list[PendingTranslation]: ...
 
@@ -73,6 +84,16 @@ class TranslationQueueStore(Protocol):
     def acquire_flush_lock(self, project_id: str, *, ttl_seconds: int) -> str | None: ...
 
     def release_flush_lock(self, project_id: str, token: str) -> None: ...
+
+    def source_fingerprints(self, project_id: str, item_keys: Sequence[str]) -> dict[str, str]: ...
+
+    def save_source_fingerprints(
+        self, project_id: str, fingerprints: Mapping[str, str]
+    ) -> None: ...
+
+    def has_source_baseline(self) -> bool: ...
+
+    def mark_source_baseline(self) -> None: ...
 
 
 class FlushScheduler(Protocol):
@@ -132,6 +153,12 @@ class UpstashQueueStore:
         self._redis.hset(key, developer_id, encode_pending(text, 0))
         self._redis.expire(key, self._pending_ttl_seconds)
 
+    def enqueue_if_absent(self, project_id: str, developer_id: str, text: str) -> bool:
+        key = self._key("pending", project_id)
+        added = bool(self._redis.hsetnx(key, developer_id, encode_pending(text, 0)))
+        self._redis.expire(key, self._pending_ttl_seconds)
+        return added
+
     def pending(self, project_id: str) -> list[PendingTranslation]:
         raw_items = self._redis.hgetall(self._key("pending", project_id)) or {}
         items = (
@@ -190,6 +217,58 @@ class UpstashQueueStore:
             args=[token],
         )
 
+    def machine_fingerprints(
+        self, project_id: str, item_keys: Sequence[str], locales: Sequence[str]
+    ) -> dict[str, dict[str, str]]:
+        fields = {
+            _machine_field(item_key, locale): (item_key, locale)
+            for item_key in item_keys
+            for locale in locales
+        }
+        found: dict[str, dict[str, str]] = {}
+        for name, value in self._read_fields("machine", project_id, list(fields)).items():
+            item_key, locale = fields[name]
+            found.setdefault(item_key, {})[locale] = value
+        return found
+
+    def save_machine_fingerprints(
+        self, project_id: str, fingerprints: Mapping[str, Mapping[str, str | None]]
+    ) -> None:
+        key = self._key("machine", project_id)
+        values = {
+            _machine_field(item_key, locale): value
+            for item_key, by_locale in fingerprints.items()
+            for locale, value in by_locale.items()
+        }
+        saved = {name: value for name, value in values.items() if value is not None}
+        if saved:
+            self._redis.hset(key, values=saved)
+        if removed := [name for name in values if name not in saved]:
+            self._redis.hdel(key, *removed)
+
+    def source_fingerprints(self, project_id: str, item_keys: Sequence[str]) -> dict[str, str]:
+        return self._read_fields("source", project_id, item_keys)
+
+    def save_source_fingerprints(self, project_id: str, fingerprints: Mapping[str, str]) -> None:
+        if fingerprints:
+            self._redis.hset(self._key("source", project_id), values=dict(fingerprints))
+
+    def has_source_baseline(self) -> bool:
+        return bool(self._redis.exists(self._key("reconcile", "baseline")))
+
+    def mark_source_baseline(self) -> None:
+        self._redis.set(self._key("reconcile", "baseline"), "1")
+
+    def _read_fields(self, kind: str, project_id: str, fields: Sequence[str]) -> dict[str, str]:
+        if not fields:
+            return {}
+        values = self._redis.hmget(self._key(kind, project_id), *fields)
+        return {
+            name: str(value)
+            for name, value in zip(fields, values, strict=True)
+            if value is not None
+        }
+
     def _key(self, kind: str, value: str) -> str:
         return f"{self._prefix}:{kind}:{value}"
 
@@ -217,5 +296,54 @@ class QStashFlushScheduler:
         )
 
 
+class QStashReconcileSchedule:
+    def __init__(
+        self,
+        *,
+        token: str,
+        base_url: str,
+        callback_url: str,
+        cron: str,
+        store: TranslationQueueStore,
+        client: Any | None = None,
+    ) -> None:
+        self._client = client or QStash(token, base_url=base_url)
+        self._callback_url = callback_url
+        self._cron = cron.strip()
+        self._store = store
+
+    def ensure(self) -> None:
+        """Create or refresh the schedule at most once a day, so that a deploy needs no setup."""
+        if not self._cron:
+            return
+        claim = f"reconcile-schedule:{self._callback_url}:{self._cron}"
+        try:
+            if not self._store.claim_event(claim, ttl_seconds=RECONCILE_SCHEDULE_REFRESH_SECONDS):
+                return
+            try:
+                self._client.schedule.create_json(
+                    destination=self._callback_url,
+                    body={},
+                    cron=self._cron,
+                    schedule_id=RECONCILE_SCHEDULE_ID,
+                    retries=1,
+                )
+            except Exception:
+                self._store.release_event(claim)
+                raise
+        except Exception as exc:
+            logger.warning(
+                "Creating the reconcile schedule failed error_type=%s", exc.__class__.__name__
+            )
+
+
 def flush_callback_url(public_base_url: str) -> str:
     return f"{public_base_url.rstrip('/')}{FLUSH_ENDPOINT_PATH}"
+
+
+def reconcile_callback_url(public_base_url: str) -> str:
+    return f"{public_base_url.rstrip('/')}{RECONCILE_ENDPOINT_PATH}"
+
+
+def _machine_field(item_key: str, locale: str) -> str:
+    return f"{item_key}:{locale}"

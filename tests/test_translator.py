@@ -6,7 +6,14 @@ from typing import cast
 import pytest
 from google.genai import types
 
-from app.translator import SYSTEM_INSTRUCTION, GeminiTranslator, TranslationError
+from app.translator import (
+    BATCH_INSTRUCTION,
+    REVISION_INSTRUCTION,
+    SYSTEM_INSTRUCTION,
+    GeminiTranslator,
+    ItemContext,
+    TranslationError,
+)
 from tests.gemini_fakes import FakeGenerateContentResponse, FakeModels, fake_client
 
 
@@ -290,3 +297,98 @@ def test_gemini_batch_wraps_provider_errors() -> None:
         translator.translate_batch(
             source_locale="ko", target_locales=("en",), texts={"hom-1": "홈"}
         )
+
+
+def translate_reviewed(
+    source: str,
+    reviewed: ItemContext,
+    *replies: dict[str, object] | Exception,
+) -> tuple[dict[str, str], FakeModels]:
+    models = FakeModels(replies=list(replies))
+    translator = GeminiTranslator(api_key="", model="gemini-test", client=fake_client(models))
+    result = translator.translate(
+        source_locale="ko", target_locales=("en",), text=source, context=reviewed
+    )
+    return result, models
+
+
+def test_reviewed_items_are_revised_in_their_own_request() -> None:
+    models = FakeModels(
+        replies=[
+            {"items": [{"id": "1", "en": "Cancel", "ja": "キャンセル"}]},
+            {"items": [{"id": "1", "en": "Keep it now", "ja": "今すぐ保存"}]},
+        ]
+    )
+    translator = GeminiTranslator(api_key="", model="gemini-test", client=fake_client(models))
+
+    result = translator.translate_batch(
+        source_locale="ko",
+        target_locales=("en", "ja"),
+        texts={"a": "지금 저장", "b": "취소"},
+        contexts={
+            "a": ItemContext(reviewed={"en": "Keep it"}, reviewed_source="저장"),
+            "b": ItemContext(reviewed_source="닫기"),
+        },
+    )
+
+    assert result == {
+        "a": {"en": "Keep it now", "ja": "今すぐ保存"},
+        "b": {"en": "Cancel", "ja": "キャンセル"},
+    }
+    assert [request["items"] for request in models.requests] == [
+        [{"id": "1", "text": "취소"}],
+        [
+            {
+                "id": "1",
+                "text": "지금 저장",
+                "reviewed_source": "저장",
+                "reviewed": {"en": "Keep it"},
+            }
+        ],
+    ]
+    instructions = [
+        cast(types.GenerateContentConfig, call["config"]).system_instruction
+        for call in models.calls
+    ]
+    assert instructions == [
+        SYSTEM_INSTRUCTION + BATCH_INSTRUCTION,
+        REVISION_INSTRUCTION + BATCH_INSTRUCTION,
+    ]
+
+
+def test_revision_may_keep_the_format_a_person_chose() -> None:
+    result, models = translate_reviewed(
+        "어제의 기록을\n모두 완료했어요",
+        ItemContext(
+            reviewed={"en": "All of today's logs are done."},
+            reviewed_source="오늘의 기록을\n모두 완료했어요",
+        ),
+        {"en": "All of yesterday's logs are done."},
+    )
+
+    assert result == {"en": "All of yesterday's logs are done."}
+    assert len(models.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("reviewed", "revision", "problem"),
+    [
+        ("Hey {{name}}", "Welcome back", "must keep every placeholder"),
+        ("Hey", "Welcome back", "must keep every placeholder"),
+        ("Hey {{name}}", "Welcome back {{name}}.", "must not end with a period"),
+        ("Hey {{name}}", "{{name}}님 안녕", "must not contain Korean text"),
+    ],
+)
+def test_revision_that_breaks_other_rules_is_corrected(
+    reviewed: str, revision: str, problem: str
+) -> None:
+    result, models = translate_reviewed(
+        "{{name}}님, 다시 오셨네요",
+        ItemContext(reviewed={"en": reviewed}, reviewed_source="{{name}}님, 안녕하세요"),
+        {"en": revision},
+        {"en": "Welcome back {{name}}"},
+    )
+
+    assert result == {"en": "Welcome back {{name}}"}
+    assert problem in models.requests[1]["problems"]["en"][0]
+    assert models.requests[1]["reviewed"] == {"en": reviewed}

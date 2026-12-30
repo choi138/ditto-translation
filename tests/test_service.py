@@ -26,7 +26,7 @@ from app.models import EventInProgressError, EventStart, ProcessOutcome, Process
 from app.security import signed_headers
 from app.service import DittoTranslationService
 from app.store import TranslationStore
-from app.translator import Translator
+from app.translator import ItemContext, Translator
 
 
 @dataclass
@@ -42,6 +42,8 @@ class DittoUpdate:
 class FakeTranslator(Translator):
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[str, ...], str]] = []
+        self.contexts: list[ItemContext | None] = []
+        self.outputs: dict[str, str] = {}
         self.failures_remaining = 0
 
     def translate(
@@ -50,12 +52,14 @@ class FakeTranslator(Translator):
         source_locale: str,
         target_locales: tuple[str, ...],
         text: str,
+        context: ItemContext | None = None,
     ) -> dict[str, str]:
         self.calls.append((source_locale, target_locales, text))
+        self.contexts.append(context)
         if self.failures_remaining:
             self.failures_remaining -= 1
             raise RuntimeError("temporary translation failure")
-        return {locale: f"{text} [{locale}]" for locale in target_locales}
+        return {locale: f"{text} [{locale}]" for locale in target_locales} | self.outputs
 
 
 class FakeDittoClient(DittoUpdateClient):
@@ -173,9 +177,9 @@ def test_ko_base_change_updates_ko_variant_and_translated_targets(
     assert result.updated_locales == ("ko", "en", "ja")
     assert translator.calls == [("ko", ("en", "ja"), "안녕하세요")]
     assert [(update.locale, update.variant_id, update.text) for update in ditto.updates] == [
-        ("ko", "ko", "안녕하세요"),
         ("en", "en", "안녕하세요 [en]"),
         ("ja", "ja", "안녕하세요 [ja]"),
+        ("ko", "ko", "안녕하세요"),
     ]
 
 
@@ -194,9 +198,9 @@ def test_text_item_creation_updates_ko_variant_and_translated_targets(
     assert result.updated_locales == ("ko", "en", "ja")
     assert translator.calls == [("ko", ("en", "ja"), "새 문구")]
     assert [(update.locale, update.variant_id, update.text) for update in ditto.updates] == [
-        ("ko", "ko", "새 문구"),
         ("en", "en", "새 문구 [en]"),
         ("ja", "ja", "새 문구 [ja]"),
+        ("ko", "ko", "새 문구"),
     ]
 
 
@@ -221,8 +225,8 @@ def test_english_base_text_keeps_the_korean_variant(
     assert result.updated_locales == ("en", "ja")
     assert translator.calls == [("en", ("ja",), "Get started")]
     assert [(update.locale, update.variant_id, update.text) for update in ditto.updates] == [
-        ("en", "en", "Get started"),
         ("ja", "ja", "Get started [ja]"),
+        ("en", "en", "Get started"),
     ]
 
 
@@ -257,8 +261,8 @@ def test_reviewed_translation_is_kept_while_other_targets_are_written(
     assert ditto.listings == [("app", ("ko", "en", "ja"))]
     assert translator.calls == [("ko", ("ja",), "저장하기")]
     assert [(update.locale, update.text, update.status) for update in ditto.updates] == [
-        ("ko", "저장하기", None),
         ("ja", "저장하기 [ja]", "REVIEW"),
+        ("ko", "저장하기", None),
     ]
     assert ditto.status_only_updates == ([("en", "WIP")] if status == "FINAL" else [])
 
@@ -466,9 +470,9 @@ def test_base_change_after_variant_edit_retranslates_all_targets(
     assert result.updated_locales == ("ko", "en", "ja")
     assert translator.calls == [("ko", ("en", "ja"), "웰니스")]
     assert [(update.locale, update.text) for update in ditto.updates] == [
-        ("ko", "웰니스"),
         ("en", "웰니스 [en]"),
         ("ja", "웰니스 [ja]"),
+        ("ko", "웰니스"),
     ]
 
 
@@ -793,7 +797,7 @@ def test_failed_ditto_update_does_not_create_self_generated_marker(
     assert len(translator.calls) == 1
 
 
-def test_source_variant_marker_is_preserved_when_later_target_update_fails(
+def test_target_marker_is_preserved_when_a_later_target_update_fails(
     settings: Settings,
     fakes: tuple[FakeTranslator, FakeDittoClient],
     signing_key: str,
@@ -810,28 +814,28 @@ def test_source_variant_marker_is_preserved_when_later_target_update_fails(
     payload = base_payload(text_after="부분 실패")
 
     with pytest.raises(RuntimeError):
-        process(service, payload, signing_key, "req-source-marker-retry")
+        process(service, payload, signing_key, "req-target-marker-retry")
 
-    echoed_source_variant = process(
+    echoed_target = process(
         service,
-        variant_payload(variant_id="ko", text_after="부분 실패"),
+        variant_payload(variant_id="en", text_after="부분 실패 [en]"),
         signing_key,
-        "req-source-marker-echo",
+        "req-target-marker-echo",
     )
 
-    assert echoed_source_variant.outcome == ProcessOutcome.SKIPPED
-    assert echoed_source_variant.reason == "self-generated update"
+    assert echoed_target.outcome == ProcessOutcome.SKIPPED
+    assert echoed_target.reason == "self-generated update"
     assert translator.calls == [("ko", ("en", "ja"), "부분 실패")]
 
     ditto.fail_locale = None
-    result = process(service, payload, signing_key, "req-source-marker-retry")
+    result = process(service, payload, signing_key, "req-target-marker-retry")
 
     assert result.outcome == ProcessOutcome.PROCESSED
     assert translator.calls == [
         ("ko", ("en", "ja"), "부분 실패"),
         ("ko", ("en", "ja"), "부분 실패"),
     ]
-    assert [update.locale for update in ditto.updates] == ["ko", "en", "ko", "en", "ja"]
+    assert [update.locale for update in ditto.updates] == ["en", "en", "ja", "ko"]
 
 
 def test_permanent_ditto_update_failure_is_not_retried(
@@ -1437,3 +1441,29 @@ def variant_payload(variant_id: str, text_after: str) -> dict[str, object]:
             "variantTextAfter": text_after,
         },
     }
+
+
+def test_text_a_person_edited_is_revised_on_the_synchronous_path(
+    service: DittoTranslationService,
+    fakes: tuple[FakeTranslator, FakeDittoClient],
+    signing_key: str,
+) -> None:
+    translator, ditto = fakes
+    ditto.items = [reviewed_item(("", "NONE"))]
+    process(service, base_payload(text_after="저장하기"), signing_key, "req-1")
+    process(service, base_payload(text_after="임시 저장"), signing_key, "req-2")
+    ditto.items[0].variant_texts["en"] = "Keep it"
+    translator.outputs = {"en": "Keep it now"}
+    process(service, base_payload(text_after="지금 저장"), signing_key, "req-3")
+    process(service, base_payload(text_after="바로 저장"), signing_key, "req-4")
+
+    assert [
+        (dict(context.reviewed), context.reviewed_source)
+        for context in translator.contexts
+        if context is not None
+    ] == [
+        ({}, "저장"),
+        ({}, "저장하기"),
+        ({"en": "Keep it"}, "임시 저장"),
+        ({"en": "Keep it now"}, "지금 저장"),
+    ]

@@ -56,6 +56,7 @@ class Settings(BaseSettings):
     flush_time_budget_seconds: int = Field(default=200, ge=1)
     pending_max_attempts: int = Field(default=5, ge=1)
     event_dedup_ttl_seconds: int = Field(default=7 * 24 * 3600, ge=60)
+    reconcile_cron: str = "*/30 * * * *"
 
     base_locale: str = "ko"
 
