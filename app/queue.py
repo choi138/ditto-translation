@@ -11,7 +11,7 @@ from typing import Any, Protocol
 from qstash import QStash
 from upstash_redis import Redis
 
-from app.records import MachineTextRecords
+from app.records import TextRecords
 
 FLUSH_ENDPOINT_PATH = "/jobs/translate"
 RECONCILE_ENDPOINT_PATH = "/jobs/reconcile"
@@ -44,6 +44,12 @@ if value then
 end
 return 0
 """
+_ADD_FIELDS = """
+for index = 1, #ARGV, 2 do
+  redis.call('HSETNX', KEYS[1], ARGV[index], ARGV[index + 1])
+end
+return 1
+"""
 _COMPARE_AND_DELETE_KEY = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('DEL', KEYS[1])
@@ -60,7 +66,7 @@ class PendingTranslation:
     raw: str
 
 
-class TranslationQueueStore(MachineTextRecords, Protocol):
+class TranslationQueueStore(TextRecords, Protocol):
     def claim_event(self, event_key: str, *, ttl_seconds: int) -> bool: ...
 
     def release_event(self, event_key: str) -> None: ...
@@ -85,15 +91,17 @@ class TranslationQueueStore(MachineTextRecords, Protocol):
 
     def release_flush_lock(self, project_id: str, token: str) -> None: ...
 
-    def source_fingerprints(self, project_id: str, item_keys: Sequence[str]) -> dict[str, str]: ...
-
-    def save_source_fingerprints(
-        self, project_id: str, fingerprints: Mapping[str, str]
-    ) -> None: ...
+    def add_source_fingerprints(self, project_id: str, fingerprints: Mapping[str, str]) -> None:
+        """Save the fingerprints of items that have none yet."""
+        ...
 
     def has_source_baseline(self) -> bool: ...
 
     def mark_source_baseline(self) -> None: ...
+
+    def installed_schedule(self) -> str | None: ...
+
+    def save_installed_schedule(self, description: str, *, ttl_seconds: int) -> None: ...
 
 
 class FlushScheduler(Protocol):
@@ -253,11 +261,26 @@ class UpstashQueueStore:
         if fingerprints:
             self._redis.hset(self._key("source", project_id), values=dict(fingerprints))
 
+    def add_source_fingerprints(self, project_id: str, fingerprints: Mapping[str, str]) -> None:
+        if fingerprints:
+            self._redis.eval(
+                _ADD_FIELDS,
+                keys=[self._key("source", project_id)],
+                args=[value for field in fingerprints.items() for value in field],
+            )
+
     def has_source_baseline(self) -> bool:
         return bool(self._redis.exists(self._key("reconcile", "baseline")))
 
     def mark_source_baseline(self) -> None:
         self._redis.set(self._key("reconcile", "baseline"), "1")
+
+    def installed_schedule(self) -> str | None:
+        value = self._redis.get(self._key("reconcile", "schedule"))
+        return None if value is None else str(value)
+
+    def save_installed_schedule(self, description: str, *, ttl_seconds: int) -> None:
+        self._redis.set(self._key("reconcile", "schedule"), description, ex=ttl_seconds)
 
     def _read_fields(self, kind: str, project_id: str, fields: Sequence[str]) -> dict[str, str]:
         if not fields:
@@ -316,21 +339,20 @@ class QStashReconcileSchedule:
         """Create or refresh the schedule at most once a day, so that a deploy needs no setup."""
         if not self._cron:
             return
-        claim = f"reconcile-schedule:{self._callback_url}:{self._cron}"
+        description = f"{self._cron} {self._callback_url}"
         try:
-            if not self._store.claim_event(claim, ttl_seconds=RECONCILE_SCHEDULE_REFRESH_SECONDS):
+            if self._store.installed_schedule() == description:
                 return
-            try:
-                self._client.schedule.create_json(
-                    destination=self._callback_url,
-                    body={},
-                    cron=self._cron,
-                    schedule_id=RECONCILE_SCHEDULE_ID,
-                    retries=1,
-                )
-            except Exception:
-                self._store.release_event(claim)
-                raise
+            self._client.schedule.create_json(
+                destination=self._callback_url,
+                body={},
+                cron=self._cron,
+                schedule_id=RECONCILE_SCHEDULE_ID,
+                retries=1,
+            )
+            self._store.save_installed_schedule(
+                description, ttl_seconds=RECONCILE_SCHEDULE_REFRESH_SECONDS
+            )
         except Exception as exc:
             logger.warning(
                 "Creating the reconcile schedule failed error_type=%s", exc.__class__.__name__

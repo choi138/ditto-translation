@@ -392,3 +392,45 @@ def test_revision_that_breaks_other_rules_is_corrected(
     assert result == {"en": "Welcome back {{name}}"}
     assert problem in models.requests[1]["problems"]["en"][0]
     assert models.requests[1]["reviewed"] == {"en": reviewed}
+
+
+@pytest.mark.parametrize(
+    ("previous_source", "source", "reviewed", "revision"),
+    [
+        ("하루 1번 기록해요", "매일 1번 기록해요", "Log once a day", "Log once every day"),
+        ("기록을\n모두 완료", "오늘 기록을\n모두\n완료", "Logs are done", "Today's logs are done"),
+        (None, "기록을\n모두 완료", "Logs are done.", "All logs are done."),
+    ],
+)
+def test_revision_keeps_the_layout_and_spelled_out_numbers_of_a_person(
+    previous_source: str | None, source: str, reviewed: str, revision: str
+) -> None:
+    result, models = translate_reviewed(
+        source,
+        ItemContext(reviewed={"en": reviewed}, reviewed_source=previous_source),
+        {"en": revision},
+    )
+
+    assert result == {"en": revision}
+    assert len(models.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("previous_source", "source", "reviewed", "revision", "problem"),
+    [
+        (None, "5번 남았어요", "3 to go", "3 to go", "number 5"),
+        ("5번 남았어요", "아직 5번 남았어요", "3 to go", "Still 3 to go", "number 5"),
+        ("기록 완료", "모든 기록 완료", "Logs\nare\ndone", "All logs\nare done", "0 line breaks"),
+    ],
+)
+def test_revision_with_a_stale_number_or_another_layout_is_corrected(
+    previous_source: str | None, source: str, reviewed: str, revision: str, problem: str
+) -> None:
+    _, models = translate_reviewed(
+        source,
+        ItemContext(reviewed={"en": reviewed}, reviewed_source=previous_source),
+        {"en": revision},
+        {"en": "corrected"},
+    )
+
+    assert problem in models.requests[1]["problems"]["en"][0]

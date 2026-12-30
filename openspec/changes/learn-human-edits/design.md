@@ -43,9 +43,15 @@ and 1 was dropped because the item was renamed before the write.
   "write native copy" and "edit as little as possible" conflict. The rules for
   accuracy, glossary, and format are shared, and the translation prompt is
   unchanged.
-- **Format checks accept what the person chose.** When the edited text already
-  left out a line break or added a period, the revision may do the same.
-  Placeholders and leftover Korean are always checked.
+- **Format checks accept what the person chose.** The revision may keep the line
+  breaks and the final period of the edited text. It may leave out a number that
+  the person spelled out ("once a day"), but not when the edited text has another
+  number instead, because that number is probably stale. Placeholders and leftover
+  Korean are always checked.
+- **The processed source outranks the source variant.** A person can edit the
+  source variant, and in some items it differs from the base text on purpose. It is
+  compared only for an item without a record. When it does not match the record, it
+  is not sent as the previous source either.
 - **The source variant is written last.** A retry reads it as the source that the
   current translations belong to. If it were written first and a target failed,
   the retry would see an unchanged source and keep an outdated text.
@@ -56,13 +62,18 @@ and 1 was dropped because the item was renamed before the write.
   missed one. Afterwards, an item without a record is new: it is queued when a
   translation is missing.
 - **What counts as finished.** A source is recorded after all writes succeed, or
-  when Ditto permanently rejects a listed item, which would be rejected again. An
-  item that is not listed under its queued ID was renamed, so it stays unrecorded
-  and is found under its new ID. Items dropped after repeated temporary failures
-  are also queued again.
+  when Ditto permanently rejects an item that a new listing still shows under the
+  same ID, because it would be rejected again. An item that was renamed, or dropped
+  after repeated temporary failures, keeps its old record or gets an empty one, so
+  the next check queues it again.
+- **The check runs next to flushes without a lock.** It reads the records first and
+  the suspicious items again afterwards, so it cannot queue a text that is older
+  than a finished translation. It only adds missing records and never replaces one,
+  and it does not record an item that is still queued.
 - **The app registers the schedule.** Creating a QStash schedule with a fixed ID
-  updates it, so a flush refreshes it at most once a day. A deployment needs no
-  manual step and no new secret. A failure is logged and does not fail the flush.
+  updates it, so a flush refreshes it once a day, or when the stored interval or URL
+  differs from the configured one. A deployment needs no manual step and no new
+  secret. A failure is logged and does not fail the flush.
 
 ## Risks / Trade-offs
 

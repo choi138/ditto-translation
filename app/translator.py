@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Protocol, cast
 
@@ -163,6 +163,13 @@ Write a new translation that fixes every listed problem and still follows all th
 
 
 @dataclass(frozen=True)
+class _AcceptedFormat:
+    line_breaks: int | None = None
+    numbers: frozenset[str] = frozenset()
+    final_period: bool = False
+
+
+@dataclass(frozen=True)
 class _Item:
     text: str
     target_locales: tuple[str, ...]
@@ -200,12 +207,7 @@ class _Item:
         problems = glossary_problems(
             translation, [term for term in self.terms if term.locale == locale]
         )
-        accepted = self._accepted_format(locale)
-        problems += [
-            problem
-            for problem in format_problems(self.text, translation)
-            if problem not in accepted
-        ]
+        problems += format_problems(self.text, translation, self._accepted_format(locale))
         if locale != "ko" and HANGUL.search(NON_COPY.sub(" ", translation)):
             problems.append("must not contain Korean text")
         limit = self.context.max_characters.get(locale)
@@ -214,13 +216,22 @@ class _Item:
             problems.append(f"must have at most {limit} characters, but has {length}")
         return problems
 
-    def _accepted_format(self, locale: str) -> set[str]:
+    def _accepted_format(self, locale: str) -> _AcceptedFormat:
         """Return where the reviewed wording deliberately leaves the format of its source."""
         reviewed = self.reviewed.get(locale)
         if reviewed is None:
-            return set()
-        problems = format_problems(self.context.reviewed_source or self.text, reviewed)
-        return set(problems) - {PLACEHOLDER_PROBLEM}
+            return _AcceptedFormat()
+        source = self.context.reviewed_source
+        line_breaks = _line_breaks(reviewed)
+        numbers, source_numbers = set(_numbers(reviewed)), set(_numbers(source or ""))
+        return _AcceptedFormat(
+            line_breaks=None
+            if source is not None and _line_breaks(source) == line_breaks
+            else line_breaks,
+            # "Once a day" for "하루 1번". Another number instead of the one in the source is stale.
+            numbers=frozenset(source_numbers - numbers if numbers <= source_numbers else ()),
+            final_period=_adds_period(source or self.text, reviewed),
+        )
 
 
 _Items = Mapping[str, _Item]
@@ -558,29 +569,42 @@ def _is_better(
     )
 
 
-def format_problems(source: str, translation: str) -> list[str]:
+def format_problems(
+    source: str, translation: str, accepted: _AcceptedFormat | None = None
+) -> list[str]:
+    accepted = accepted or _AcceptedFormat()
     problems: list[str] = []
-    line_breaks = len(LINE_BREAK.findall(source))
-    if len(LINE_BREAK.findall(translation)) != line_breaks:
+    line_breaks = _line_breaks(source)
+    if _line_breaks(translation) not in {line_breaks, accepted.line_breaks}:
         problems.append(f"must have exactly {line_breaks} line breaks, like the source")
-    problems += value_problems(source, translation)
-    if translation.rstrip().endswith((".", "。")) and not source.rstrip().endswith(
-        (".", "。", "!", "?", "…")
-    ):
+    problems += value_problems(source, translation, accepted.numbers)
+    if _adds_period(source, translation) and not accepted.final_period:
         problems.append("must not end with a period, because the source does not")
     return problems
 
 
-def value_problems(source: str, translation: str) -> list[str]:
+def value_problems(
+    source: str, translation: str, accepted_numbers: Collection[str] = ()
+) -> list[str]:
     translated_numbers = _numbers(translation)
     problems = [
         f"must contain the number {number} of the source"
         for number in _numbers(source)
-        if number not in translated_numbers
+        if number not in translated_numbers and number not in accepted_numbers
     ]
     if Counter(_PLACEHOLDER.findall(source)) != Counter(_PLACEHOLDER.findall(translation)):
         problems.append(PLACEHOLDER_PROBLEM)
     return problems
+
+
+def _line_breaks(text: str) -> int:
+    return len(LINE_BREAK.findall(text))
+
+
+def _adds_period(source: str, translation: str) -> bool:
+    return translation.rstrip().endswith((".", "。")) and not source.rstrip().endswith(
+        (".", "。", "!", "?", "…")
+    )
 
 
 def _numbers(text: str) -> dict[str, None]:

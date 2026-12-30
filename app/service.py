@@ -346,6 +346,9 @@ class DittoTranslationService:
             target_locales=target_locales,
             settings=self._settings,
             machine_fingerprints=machine.get(text_item.record_key),
+            source_fingerprint=self._store.source_fingerprints(
+                change.project_id, [text_item.record_key]
+            ).get(text_item.record_key),
         )
 
     def _translate_with_retry(
@@ -438,6 +441,10 @@ class DittoTranslationService:
                 )
             updated_locales.insert(
                 0 if locale == change.source_locale else len(updated_locales), locale
+            )
+        if text_item is not None:
+            self._store.save_source_fingerprints(
+                change.project_id, {text_item.record_key: fingerprint(change.source_text)}
             )
         return tuple(updated_locales)
 

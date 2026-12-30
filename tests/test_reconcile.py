@@ -39,11 +39,12 @@ URL = "https://ditto.example.com/jobs/reconcile"
 @dataclass
 class FakeWorkspaceClient:
     projects: dict[str, list[DittoTextItem]]
+    scanned: list[DittoTextItem] | None = None
     project_listings: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
 
     def list_workspace_text_items(self) -> dict[str, list[DittoTextItem]]:
         return {
-            project_id: [replace(item, variant_texts={}) for item in items]
+            project_id: [replace(item, variant_texts={}) for item in self.scanned or items]
             for project_id, items in self.projects.items()
         }
 
@@ -147,7 +148,40 @@ def test_new_item_is_queued_only_when_a_translation_is_missing(settings: Setting
 
     assert result == ReconcileResult(checked=3, recorded=1, queued=1)
     assert workspace.pending() == {"new": "취소"}
-    assert workspace.client.project_listings == [(PROJECT, ("en", "ja"))]
+    assert workspace.client.project_listings == [(PROJECT, ("ko", "en", "ja"))]
+
+
+def test_scan_that_a_flush_overtook_does_not_bring_back_the_older_text(settings: Settings) -> None:
+    workspace = Workspace(settings, text_item("a", "저장"))
+    workspace.reconcile()
+    workspace.client.scanned = [text_item("a", "저장")]
+    workspace.client.projects[PROJECT] = [text_item("a", "저장하기")]
+    workspace.store.save_source_fingerprints(PROJECT, {"internal-a": fingerprint("저장하기")})
+
+    assert workspace.reconcile().queued == 0
+    assert workspace.pending() == {}
+
+
+def test_queued_item_is_not_recorded_as_processed(settings: Settings) -> None:
+    item = text_item("a", "저장하기", ko="저장", en="Save", ja="保存")
+    once = settings.model_copy(update={"pending_max_attempts": 1})
+    workspace = Workspace(once, item)
+    workspace.store.enqueue(PROJECT, "a", "저장하기")
+
+    assert workspace.reconcile() == ReconcileResult(checked=1, recorded=0, queued=0)
+
+    flush(workspace, FakeBatchDittoClient(items=[item], unavailable={("en", "REVIEW")}))
+    assert workspace.pending() == {}
+    assert workspace.reconcile().queued == 1
+
+
+def test_new_english_item_needs_no_english_variant(settings: Settings) -> None:
+    workspace = Workspace(settings, text_item("a", "저장"))
+    workspace.reconcile()
+
+    result = workspace.reconcile(text_item("start", "Get started", ja="はじめる"))
+
+    assert result == ReconcileResult(checked=1, recorded=1, queued=0)
 
 
 def test_component_and_blank_items_are_ignored(settings: Settings) -> None:
@@ -183,6 +217,32 @@ def test_change_lost_to_a_rename_is_queued_under_the_new_id(settings: Settings) 
     renamed = replace(text_item("a", "저장하기"), developer_id="app.save")
     workspace.store.enqueue(PROJECT, "a", "저장하기")
     flush(workspace, FakeBatchDittoClient(items=[renamed], permanent_ids={"a"}))
+    assert workspace.pending() == {}
+
+    workspace.reconcile(renamed)
+
+    assert workspace.pending() == {"app.save": "저장하기"}
+
+
+@pytest.mark.parametrize("known_before", [True, False])
+def test_item_renamed_during_the_translation_is_queued_under_the_new_id(
+    settings: Settings, known_before: bool
+) -> None:
+    changed = text_item("a", "저장하기", ko="저장", en="Save", ja="保存")
+    renamed = replace(changed, developer_id="app.save")
+
+    class RenamingDittoClient(FakeBatchDittoClient):
+        def list_project_text_items(
+            self, *, project_id: str, variant_ids: Sequence[str]
+        ) -> list[DittoTextItem]:
+            listed = super().list_project_text_items(project_id=project_id, variant_ids=variant_ids)
+            self.items = [renamed]
+            return listed
+
+    workspace = Workspace(settings, *([text_item("a", "저장")] if known_before else []))
+    workspace.reconcile()
+    workspace.store.enqueue(PROJECT, "a", "저장하기")
+    flush(workspace, RenamingDittoClient(items=[changed], permanent_ids={"a"}))
     assert workspace.pending() == {}
 
     workspace.reconcile(renamed)
@@ -231,6 +291,13 @@ def test_upstash_store_round_trips_records() -> None:
     store.save_source_fingerprints(PROJECT, {"a": "5"})
     assert store.source_fingerprints(PROJECT, ["a", "b"]) == {"a": "5"}
     assert store.source_fingerprints("other", ["a"]) == {}
+    store.add_source_fingerprints(PROJECT, {})
+    store.add_source_fingerprints(PROJECT, {"a": "6", "b": "7"})
+    assert store.source_fingerprints(PROJECT, ["a", "b"]) == {"a": "5", "b": "7"}
+
+    assert store.installed_schedule() is None
+    store.save_installed_schedule("0 * * * * url", ttl_seconds=60)
+    assert store.installed_schedule() == "0 * * * * url"
 
     assert not store.has_source_baseline()
     store.mark_source_baseline()
@@ -241,15 +308,19 @@ def test_upstash_store_round_trips_records() -> None:
     assert [item.text for item in store.pending(PROJECT)] == ["저장"]
 
 
-def test_sqlite_store_round_trips_machine_records(settings: Settings) -> None:
+def test_sqlite_store_round_trips_records(settings: Settings) -> None:
     store = TranslationStore(settings.sqlite_path)
     store.save_machine_fingerprints(PROJECT, {"a": {"en": "1", "ja": "2"}})
     store.save_machine_fingerprints(PROJECT, {"a": {"en": None, "ja": "3"}})
+    store.save_source_fingerprints(PROJECT, {"a": "4", "b": "5"})
+    store.save_source_fingerprints(PROJECT, {"a": "6"})
 
     reopened = TranslationStore(settings.sqlite_path)
 
     assert reopened.machine_fingerprints(PROJECT, ["a", "b"], ["en", "ja"]) == {"a": {"ja": "3"}}
     assert reopened.machine_fingerprints(PROJECT, ["a"], ["en"]) == {}
+    assert reopened.source_fingerprints(PROJECT, ["a", "b", "c"]) == {"a": "6", "b": "5"}
+    assert reopened.source_fingerprints("other", ["a"]) == {}
 
 
 def test_fingerprint_ignores_only_the_line_ending_style() -> None:
@@ -326,8 +397,15 @@ def test_reconcile_schedule_is_created_once_per_period() -> None:
             "retries": 1,
         }
     ]
-    make_schedule(store, client, cron="0 * * * *").ensure()
-    assert len(client.calls) == 2
+
+
+def test_reconcile_schedule_follows_every_configuration_change() -> None:
+    store, client = InMemoryQueueStore(), FakeQStash()
+
+    for cron in ("*/30 * * * *", "0 * * * *", "*/30 * * * *"):
+        make_schedule(store, client, cron=cron).ensure()
+
+    assert [call["cron"] for call in client.calls] == ["*/30 * * * *", "0 * * * *", "*/30 * * * *"]
 
 
 def test_reconcile_schedule_failure_is_retried_later(caplog: pytest.LogCaptureFixture) -> None:

@@ -442,6 +442,9 @@ class FakeRedis:
             removed += int(self.values.pop(key, None) is not None)
         return removed
 
+    def get(self, key: str) -> str | None:
+        return self.values.get(key)
+
     def exists(self, *keys: str) -> int:
         return sum(key in self.values for key in keys)
 
@@ -475,6 +478,10 @@ class FakeRedis:
         return dict(self.hashes.get(key, {}))
 
     def eval(self, script: str, keys: list[str], args: list[str]) -> int:
+        if "HSETNX" in script:
+            for field, value in zip(args[::2], args[1::2], strict=True):
+                self.hsetnx(keys[0], field, value)
+            return 1
         if "HEXISTS" in script:
             fields = self.hashes.get(keys[0], {})
             if args[0] not in fields:

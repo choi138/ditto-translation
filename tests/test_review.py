@@ -413,6 +413,24 @@ def test_source_change_is_found_when_the_source_variant_was_edited_too(settings:
 
     [context] = flusher.translator.contexts[-1].values()
     assert context.reviewed == {"en": "Keep it"}
+    assert context.reviewed_source is None
+
+
+@pytest.mark.parametrize("source_variant", ["{{name}} 저장", ""])
+def test_recorded_source_outranks_the_source_variant(
+    settings: Settings, source_variant: str
+) -> None:
+    flusher = Flusher(
+        settings,
+        text_item("a", ko=(source_variant, None), en=("Keep it", "FINAL")),
+        text_item("b", ko=(source_variant, None), en=("Leave", "NONE")),
+    )
+    flusher.store.sources = {PROJECT: {"a": fingerprint("저장"), "b": fingerprint("취소")}}
+
+    flusher.flush(a="저장", b="취소")
+
+    assert flusher.variant("a", "en") == ("Keep it", "FINAL")
+    assert flusher.variant("b", "en") == ("Leave", "NONE")
 
 
 def test_untranslated_korean_text_is_not_a_reference(settings: Settings) -> None:

@@ -20,6 +20,7 @@ class InMemoryQueueStore:
     machine: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
     sources: dict[str, dict[str, str]] = field(default_factory=dict)
     baseline: bool = False
+    schedule: str | None = None
 
     def claim_event(self, event_key: str, *, ttl_seconds: int) -> bool:
         if event_key in self.events:
@@ -122,11 +123,21 @@ class InMemoryQueueStore:
     def save_source_fingerprints(self, project_id: str, fingerprints: Mapping[str, str]) -> None:
         self.sources.setdefault(project_id, {}).update(fingerprints)
 
+    def add_source_fingerprints(self, project_id: str, fingerprints: Mapping[str, str]) -> None:
+        for key, value in fingerprints.items():
+            self.sources.setdefault(project_id, {}).setdefault(key, value)
+
     def has_source_baseline(self) -> bool:
         return self.baseline
 
     def mark_source_baseline(self) -> None:
         self.baseline = True
+
+    def installed_schedule(self) -> str | None:
+        return self.schedule
+
+    def save_installed_schedule(self, description: str, *, ttl_seconds: int) -> None:
+        self.schedule = description
 
 
 @dataclass

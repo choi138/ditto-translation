@@ -9,7 +9,7 @@ from typing import Literal, Protocol
 from app.config import Settings
 from app.ditto import DittoBatchUpdateClient, DittoTextItem, PermanentDittoApiError
 from app.queue import FlushScheduler, PendingTranslation, TranslationQueueStore
-from app.records import fingerprint
+from app.records import UNFINISHED_SOURCE, fingerprint
 from app.retry import retry_call
 from app.review import (
     MACHINE_TRANSLATED_STATUS,
@@ -115,7 +115,7 @@ class BatchTranslationWorker:
                 ):
                     break
                 totals += (
-                    self._defer(project_id, chunk)
+                    self._defer(project_id, chunk, {})
                     if text_items is None
                     else self._process_chunk(project_id, source_locale, chunk, text_items)
                 )
@@ -356,7 +356,7 @@ class BatchTranslationWorker:
             or reviewed[item.developer_id].covers(target_locales)
         ]
         missing = [item for item in chunk if item not in ready]
-        outcome = self._defer(project_id, missing)
+        outcome = self._defer(project_id, missing, text_items)
 
         target_variant_ids = {
             locale: variant_id
@@ -467,6 +467,22 @@ class BatchTranslationWorker:
             },
         )
 
+    def _mark_unfinished(
+        self,
+        project_id: str,
+        items: Sequence[PendingTranslation],
+        text_items: Mapping[str, DittoTextItem],
+    ) -> None:
+        """Keep a dropped item without a record from being recorded as processed."""
+        self._store.add_source_fingerprints(
+            project_id,
+            {
+                text_items[item.developer_id].record_key: UNFINISHED_SOURCE
+                for item in items
+                if item.developer_id in text_items
+            },
+        )
+
     def _settle_failures(
         self,
         project_id: str,
@@ -475,9 +491,21 @@ class BatchTranslationWorker:
         text_items: Mapping[str, DittoTextItem],
     ) -> _ChunkOutcome:
         rejected = [item for item in items if failed.get(item.developer_id) == "permanent"]
-        # Ditto would reject these again, so reconciliation must not queue them. An item that is
-        # not listed was renamed in the meantime and stays unrecorded, so that it is found again.
-        self._save_sources(project_id, rejected, text_items)
+        if rejected:
+            # Ditto would reject a listed item again, so its source counts as processed. An item
+            # that was renamed in the meantime must be found again under its new ID.
+            listed = self._project_text_items(project_id) or {}
+            refused = [
+                item
+                for item in rejected
+                if item.developer_id in text_items
+                and item.developer_id in listed
+                and listed[item.developer_id].record_key == text_items[item.developer_id].record_key
+            ]
+            self._save_sources(project_id, refused, text_items)
+            self._mark_unfinished(
+                project_id, [item for item in rejected if item not in refused], text_items
+            )
         for item in rejected:
             logger.error(
                 "Dropping queued translation after a permanent Ditto API failure",
@@ -485,7 +513,9 @@ class BatchTranslationWorker:
             )
             self._store.complete(project_id, item)
         retried = self._defer(
-            project_id, [item for item in items if failed.get(item.developer_id) == "transient"]
+            project_id,
+            [item for item in items if failed.get(item.developer_id) == "transient"],
+            text_items,
         )
         return retried + _ChunkOutcome(dropped=len(rejected))
 
@@ -537,7 +567,12 @@ class BatchTranslationWorker:
             non_retryable_exceptions=(PermanentDittoApiError,),
         )
 
-    def _defer(self, project_id: str, items: Sequence[PendingTranslation]) -> _ChunkOutcome:
+    def _defer(
+        self,
+        project_id: str,
+        items: Sequence[PendingTranslation],
+        text_items: Mapping[str, DittoTextItem],
+    ) -> _ChunkOutcome:
         deferred = 0
         dropped = 0
         for item in items:
@@ -550,6 +585,7 @@ class BatchTranslationWorker:
                         "attempts": item.attempts + 1,
                     },
                 )
+                self._mark_unfinished(project_id, [item], text_items)
                 self._store.complete(project_id, item)
                 dropped += 1
             elif self._store.retry_later(project_id, item):

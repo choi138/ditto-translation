@@ -1467,3 +1467,20 @@ def test_text_a_person_edited_is_revised_on_the_synchronous_path(
         ({"en": "Keep it"}, "임시 저장"),
         ({"en": "Keep it now"}, "지금 저장"),
     ]
+
+
+def test_synchronous_path_finds_a_source_change_that_the_source_variant_hides(
+    service: DittoTranslationService,
+    fakes: tuple[FakeTranslator, FakeDittoClient],
+    signing_key: str,
+) -> None:
+    translator, ditto = fakes
+    ditto.items = [reviewed_item(("", "NONE"))]
+    process(service, base_payload(text_after="임시 저장"), signing_key, "req-1")
+    ditto.items[0].variant_texts.update({"en": "Keep it", "ko": "지금 저장"})
+
+    process(service, base_payload(text_after="지금 저장"), signing_key, "req-2")
+
+    context = translator.contexts[-1]
+    assert context is not None
+    assert (dict(context.reviewed), context.reviewed_source) == ({"en": "Keep it"}, None)

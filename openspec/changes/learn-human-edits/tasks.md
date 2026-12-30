@@ -26,3 +26,11 @@
 
 - [x] 4.1 Update README and `.env.example`.
 - [x] 4.2 Run format, lint, type, unit test, and strict OpenSpec validation checks.
+
+## 5. Review findings
+
+- [x] 5.1 Keep the check from queueing an older text, replacing a record, or recording a queued item.
+- [x] 5.2 Find items that were renamed during a translation or dropped after repeated failures.
+- [x] 5.3 Detect source changes by the processed source on both paths.
+- [x] 5.4 Check stale numbers and changed layouts in revisions.
+- [x] 5.5 Follow every change of the schedule configuration, and check only the target locales of a new item.

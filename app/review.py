@@ -38,10 +38,13 @@ def find_reviewed_variants(
         return ReviewedVariants()
 
     previous_source = _last_synced_source(item, source_locale, settings)
-    source_changed = previous_source != source_text or source_fingerprint not in {
-        None,
-        fingerprint(source_text),
-    }
+    if source_fingerprint:
+        source_changed = source_fingerprint != fingerprint(source_text)
+        # Someone edited the source variant, so it is not the source of the current translations.
+        if previous_source is not None and fingerprint(previous_source) != source_fingerprint:
+            previous_source = None
+    else:
+        source_changed = previous_source != source_text
     written = machine_fingerprints or {}
     texts: dict[str, str] = {}
     approved_locales: list[str] = []

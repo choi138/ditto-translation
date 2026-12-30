@@ -231,8 +231,45 @@ class TranslationStore:
             )
             self._connection.commit()
 
+    def source_fingerprints(self, project_id: str, item_keys: Sequence[str]) -> dict[str, str]:
+        found: dict[str, str] = {}
+        with self._lock:
+            for item_key in item_keys:
+                row = self._connection.execute(
+                    """
+                    SELECT fingerprint FROM source_texts
+                    WHERE project_id = ? AND item_key = ?
+                    """,
+                    (project_id, item_key),
+                ).fetchone()
+                if row is not None:
+                    found[item_key] = str(row["fingerprint"])
+        return found
+
+    def save_source_fingerprints(self, project_id: str, fingerprints: Mapping[str, str]) -> None:
+        with self._lock:
+            self._connection.executemany(
+                """
+                INSERT INTO source_texts (project_id, item_key, fingerprint)
+                VALUES (?, ?, ?)
+                ON CONFLICT(project_id, item_key) DO UPDATE SET fingerprint = excluded.fingerprint
+                """,
+                [(project_id, item_key, value) for item_key, value in fingerprints.items()],
+            )
+            self._connection.commit()
+
     def _initialize(self) -> None:
         with self._lock:
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS source_texts (
+                    project_id TEXT NOT NULL,
+                    item_key TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    PRIMARY KEY (project_id, item_key)
+                )
+                """
+            )
             self._connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS machine_texts (
