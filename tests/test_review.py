@@ -251,6 +251,30 @@ def test_blank_variant_is_not_protected(settings: Settings, status: str) -> None
     assert flusher.variant("a", "en") == ("저장하기 [en]", "REVIEW")
 
 
+@pytest.mark.parametrize("failure", ["provider error", "omitted item"])
+def test_outdated_approval_is_marked_when_the_other_translation_never_arrives(
+    settings: Settings, failure: str
+) -> None:
+    flusher = Flusher(settings, text_item("a", ko=("저장", None), en=("Save", "FINAL")))
+    if failure == "provider error":
+        flusher.translator.failures_remaining = 1000
+    else:
+        flusher.translator.omit_ids = {"a"}
+
+    first = flusher.flush(a="저장하기")
+
+    assert first.deferred == 1
+    assert flusher.variant("a", "en") == ("Save", "WIP")
+    assert flusher.variant("a", "ko") == ("저장", None)
+
+    for _ in range(settings.pending_max_attempts - 1):
+        last = flusher.flush()
+
+    assert last.dropped == 1
+    assert flusher.store.pending(PROJECT) == []
+    assert flusher.ditto.status_writes == [("en", "WIP", ["a"])]
+
+
 def test_rejected_status_write_drops_only_the_failing_item(settings: Settings) -> None:
     flusher = Flusher(
         settings,

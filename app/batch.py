@@ -4,7 +4,7 @@ import logging
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 from app.config import Settings
 from app.ditto import DittoBatchUpdateClient, DittoTextItem, PermanentDittoApiError
@@ -20,6 +20,9 @@ from app.source_locale import detect_base_text_locale, target_locales_for
 from app.translator import BatchTranslator, ItemContext
 
 logger = logging.getLogger(__name__)
+
+_Write = tuple[str, str | None, list[tuple[str, str | None]]]
+_Failure = Literal["transient", "permanent"]
 
 
 class DeveloperIdAutoAssigner(Protocol):
@@ -44,6 +47,16 @@ class _ChunkOutcome:
     leaf_texts: tuple[tuple[str, str], ...] = ()
     protected: int = 0
     marked_outdated: int = 0
+
+    def __add__(self, other: _ChunkOutcome) -> _ChunkOutcome:
+        return _ChunkOutcome(
+            translated=self.translated + other.translated,
+            deferred=self.deferred + other.deferred,
+            dropped=self.dropped + other.dropped,
+            leaf_texts=self.leaf_texts + other.leaf_texts,
+            protected=self.protected + other.protected,
+            marked_outdated=self.marked_outdated + other.marked_outdated,
+        )
 
 
 class BatchTranslationWorker:
@@ -92,18 +105,10 @@ class BatchTranslationWorker:
             for source_locale, chunk in self._locale_chunks(items):
                 if self._clock() - started_at > self._settings.flush_time_budget_seconds:
                     break
-                outcome = (
+                totals += (
                     self._defer(project_id, chunk)
                     if text_items is None
                     else self._process_chunk(project_id, source_locale, chunk, text_items)
-                )
-                totals = _ChunkOutcome(
-                    translated=totals.translated + outcome.translated,
-                    deferred=totals.deferred + outcome.deferred,
-                    dropped=totals.dropped + outcome.dropped,
-                    leaf_texts=totals.leaf_texts + outcome.leaf_texts,
-                    protected=totals.protected + outcome.protected,
-                    marked_outdated=totals.marked_outdated + outcome.marked_outdated,
                 )
             if self._developer_id_assigner is not None and totals.leaf_texts:
                 try:
@@ -239,11 +244,34 @@ class BatchTranslationWorker:
             )
             for item in chunk
         }
+        # Before the translation and the source sync: a failed translation must not leave an
+        # outdated approval in place, and a retry detects the change by the old source variant.
+        failed, marked_outdated = self._write_all(
+            project_id,
+            [
+                (
+                    variant_id,
+                    NEEDS_ATTENTION_STATUS,
+                    [
+                        (item.developer_id, None)
+                        for item in chunk
+                        if locale in reviewed[item.developer_id].outdated_locales
+                    ],
+                )
+                for locale in target_locales
+                if (variant_id := self._settings.variant_id_for_locale(locale)) is not None
+            ],
+        )
+        outcome = self._settle_failures(project_id, chunk, failed) + _ChunkOutcome(
+            marked_outdated=marked_outdated
+        )
+        chunk = [item for item in chunk if item.developer_id not in failed]
+
         to_translate = [
             item for item in chunk if not reviewed[item.developer_id].covers(target_locales)
         ]
         if not to_translate:
-            return self._write_chunk(project_id, source_locale, chunk, reviewed, {})
+            return outcome + self._write_chunk(project_id, source_locale, chunk, reviewed, {})
 
         texts = {item.developer_id: item.text for item in to_translate}
         try:
@@ -270,7 +298,7 @@ class BatchTranslationWorker:
                 },
             )
             translations = {}
-        return self._write_chunk(project_id, source_locale, chunk, reviewed, translations)
+        return outcome + self._write_chunk(project_id, source_locale, chunk, reviewed, translations)
 
     def _write_chunk(
         self,
@@ -290,25 +318,7 @@ class BatchTranslationWorker:
         missing = [item for item in chunk if item not in ready]
         outcome = self._defer(project_id, missing)
 
-        target_variant_ids = {
-            locale: variant_id
-            for locale in target_locales
-            if (variant_id := self._settings.variant_id_for_locale(locale)) is not None
-        }
-        # A retry compares the source variant with the queued text, so syncing the source before
-        # these marks would hide the change and leave an outdated approval in place.
-        writes: list[tuple[str, str | None, list[tuple[str, str | None]]]] = [
-            (
-                variant_id,
-                NEEDS_ATTENTION_STATUS,
-                [
-                    (item.developer_id, None)
-                    for item in ready
-                    if locale in reviewed[item.developer_id].outdated_locales
-                ],
-            )
-            for locale, variant_id in target_variant_ids.items()
-        ]
+        writes: list[_Write] = []
         source_variant_id = self._settings.variant_id_for_locale(source_locale)
         if source_variant_id is not None:
             writes.append(
@@ -324,59 +334,64 @@ class BatchTranslationWorker:
                     if locale not in reviewed[item.developer_id].texts
                 ],
             )
-            for locale, variant_id in target_variant_ids.items()
+            for locale in target_locales
+            if (variant_id := self._settings.variant_id_for_locale(locale)) is not None
         )
-
-        marked_outdated = 0
-        transient_ids: set[str] = set()
-        permanent_ids: set[str] = set()
-        for variant_id, status, updates in writes:
-            remaining_updates = [
-                update for update in updates if update[0] not in transient_ids | permanent_ids
-            ]
-            if not remaining_updates:
-                continue
-            failed_transient, failed_permanent = self._write(
-                project_id, variant_id, remaining_updates, status
-            )
-            transient_ids |= failed_transient
-            permanent_ids |= failed_permanent
-            if status == NEEDS_ATTENTION_STATUS:
-                marked_outdated += (
-                    len(remaining_updates) - len(failed_transient) - len(failed_permanent)
-                )
+        failed, _ = self._write_all(project_id, writes)
 
         translated = 0
-        dropped = outcome.dropped
         leaf_texts: list[tuple[str, str]] = []
         leaf_locale = self._settings.developer_id_leaf_locale
-        retry_items: list[PendingTranslation] = []
         for item in ready:
-            if item.developer_id in permanent_ids:
-                logger.error(
-                    "Dropping queued translation after a permanent Ditto API failure",
-                    extra={"project_id": project_id, "developer_id": item.developer_id},
-                )
-                self._store.complete(project_id, item)
-                dropped += 1
-            elif item.developer_id in transient_ids:
-                retry_items.append(item)
-            elif self._store.complete(project_id, item):
+            if item.developer_id not in failed and self._store.complete(project_id, item):
                 translated += 1
                 locale_texts = {
                     **translations.get(item.developer_id, {}),
                     **reviewed[item.developer_id].texts,
                 }
                 leaf_texts.append((item.developer_id, locale_texts.get(leaf_locale, item.text)))
-        retried = self._defer(project_id, retry_items)
-        return _ChunkOutcome(
-            translated=translated,
-            deferred=outcome.deferred + retried.deferred,
-            dropped=dropped + retried.dropped,
-            leaf_texts=tuple(leaf_texts),
-            protected=sum(len(reviewed[item.developer_id].texts) for item in ready),
-            marked_outdated=marked_outdated,
+        return (
+            outcome
+            + self._settle_failures(project_id, ready, failed)
+            + _ChunkOutcome(
+                translated=translated,
+                leaf_texts=tuple(leaf_texts),
+                protected=sum(len(reviewed[item.developer_id].texts) for item in ready),
+            )
         )
+
+    def _write_all(
+        self, project_id: str, writes: Sequence[_Write]
+    ) -> tuple[dict[str, _Failure], int]:
+        failed: dict[str, _Failure] = {}
+        written = 0
+        for variant_id, status, updates in writes:
+            remaining = [update for update in updates if update[0] not in failed]
+            if not remaining:
+                continue
+            transient_ids, permanent_ids = self._write(project_id, variant_id, remaining, status)
+            failed |= dict.fromkeys(transient_ids, "transient")
+            failed |= dict.fromkeys(permanent_ids, "permanent")
+            written += len(remaining) - len(transient_ids) - len(permanent_ids)
+        return failed, written
+
+    def _settle_failures(
+        self,
+        project_id: str,
+        items: Sequence[PendingTranslation],
+        failed: Mapping[str, _Failure],
+    ) -> _ChunkOutcome:
+        rejected = [item for item in items if failed.get(item.developer_id) == "permanent"]
+        for item in rejected:
+            logger.error(
+                "Dropping queued translation after a permanent Ditto API failure",
+                extra={"project_id": project_id, "developer_id": item.developer_id},
+            )
+            self._store.complete(project_id, item)
+        retried = self._defer(
+            project_id, [item for item in items if failed.get(item.developer_id) == "transient"]
+        )
+        return retried + _ChunkOutcome(dropped=len(rejected))
 
     def _write(
         self,

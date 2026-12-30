@@ -358,6 +358,22 @@ def test_redelivery_marks_the_approval_when_the_first_mark_failed(
     assert ditto.items[0].variant_statuses["en"] == "WIP"
 
 
+def test_outdated_approval_is_marked_when_the_other_translation_fails(
+    service: DittoTranslationService,
+    fakes: tuple[FakeTranslator, FakeDittoClient],
+    signing_key: str,
+) -> None:
+    translator, ditto = fakes
+    ditto.items = [reviewed_item(("Save", "FINAL"))]
+    translator.failures_remaining = 1000
+
+    with pytest.raises(RuntimeError):
+        process(service, base_payload(text_after="저장하기"), signing_key, "req-translation-fails")
+
+    assert ditto.status_only_updates == [("en", "WIP")]
+    assert ditto.updates == []
+
+
 def test_reviewed_translation_is_not_remembered_as_self_generated(
     service: DittoTranslationService,
     fakes: tuple[FakeTranslator, FakeDittoClient],

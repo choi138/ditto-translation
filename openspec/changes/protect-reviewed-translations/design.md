@@ -38,9 +38,12 @@ status of every configured variant. `PATCH /v2/textItems` accepts an optional
   `FINAL` alone. When that variant is missing, empty, or not configured, the
   source counts as changed: the text is kept, and at worst a person checks a
   translation that was still correct.
-- **Write order.** `WIP` marks, then the source sync, then the machine
-  translations. If the source were synced first and a mark failed, the retry
-  would see an unchanged source and never mark the approval.
+- **Write order.** `WIP` marks, then the translation request, then the source
+  sync and the machine translations. If the source were synced first and a mark
+  failed, the retry would see an unchanged source and never mark the approval.
+  If the translation came first, an item whose other locale keeps failing would
+  leave the queue with an outdated approval. A retry finds the variant in `WIP`
+  and does not mark it again.
 - **Status-only updates.** They send no text and never `forceVariantCreation`,
   because the variant exists. They use the same retries, batches of 100, and
   per-item fallback as text updates.

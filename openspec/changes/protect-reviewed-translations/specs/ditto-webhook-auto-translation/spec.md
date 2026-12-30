@@ -65,6 +65,11 @@ When the source text of a protected `FINAL` target variant changed, the system S
 - **THEN** the system leaves the `FINAL` status of the `en` variant
 - **AND** the system writes the `ja` translation
 
+#### Scenario: Translation of another target fails
+- **WHEN** a base text changes, its `en` variant is `FINAL`, and the `ja` translation fails or is missing in the response
+- **THEN** the system has already set the `en` status to `WIP`
+- **AND** the system does not sync the source-locale variant in that attempt
+
 #### Scenario: Marks precede the source sync
 - **WHEN** marking an outdated approval fails temporarily
 - **THEN** the system does not sync the source-locale variant in that attempt

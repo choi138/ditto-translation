@@ -245,14 +245,15 @@ class DittoTranslationService:
             open_locales = tuple(
                 locale for locale in target_locales if locale not in reviewed.texts
             )
+            # Before the translation and the source sync: a failed translation must not leave an
+            # outdated approval in place, and a redelivery detects the change by the old source.
+            self._mark_outdated_variants(change, reviewed.outdated_locales)
 
             translation_started_at = time.perf_counter()
             translations = self._translate_with_retry(change, open_locales) if open_locales else {}
             translation_duration_ms = _duration_ms(translation_started_at)
 
             ditto_update_started_at = time.perf_counter()
-            # Before the source sync: a redelivery must still see the old source if a mark fails.
-            self._mark_outdated_variants(change, reviewed.outdated_locales)
             updated_locales = self._update_ditto_targets(change, translations, open_locales)
             ditto_update_duration_ms = _duration_ms(ditto_update_started_at)
 
