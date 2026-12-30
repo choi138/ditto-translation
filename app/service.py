@@ -20,6 +20,12 @@ from app.models import (
 )
 from app.queue import FlushScheduler, TranslationQueueStore
 from app.retry import retry_call
+from app.review import (
+    MACHINE_TRANSLATED_STATUS,
+    NEEDS_ATTENTION_STATUS,
+    ReviewedVariants,
+    find_reviewed_variants,
+)
 from app.security import (
     SignatureError,
     event_key_from_request,
@@ -235,13 +241,20 @@ class DittoTranslationService:
                 )
 
             target_locales = target_locales_for(change.source_locale, self._settings)
+            reviewed = self._read_reviewed_variants(change, target_locales)
+            open_locales = tuple(
+                locale for locale in target_locales if locale not in reviewed.texts
+            )
+            # Before the translation and the source sync: a failed translation must not leave an
+            # outdated approval in place, and a redelivery detects the change by the old source.
+            self._mark_outdated_variants(change, reviewed.outdated_locales)
 
             translation_started_at = time.perf_counter()
-            translations = self._translate_with_retry(change, target_locales)
+            translations = self._translate_with_retry(change, open_locales) if open_locales else {}
             translation_duration_ms = _duration_ms(translation_started_at)
 
             ditto_update_started_at = time.perf_counter()
-            updated_locales = self._update_ditto_targets(change, translations, target_locales)
+            updated_locales = self._update_ditto_targets(change, translations, open_locales)
             ditto_update_duration_ms = _duration_ms(ditto_update_started_at)
 
             self._store.finish_event(event_key, status="succeeded")
@@ -296,6 +309,29 @@ class DittoTranslationService:
             )
             raise
 
+    def _read_reviewed_variants(
+        self,
+        change: SourceChange,
+        target_locales: tuple[str, ...],
+    ) -> ReviewedVariants:
+        items = retry_call(
+            lambda: self._ditto_client.list_project_text_items(
+                project_id=change.project_id,
+                variant_ids=tuple(self._settings.variant_id_to_locale),
+            ),
+            attempts=self._settings.ditto_retry_attempts,
+            initial_delay_seconds=self._settings.ditto_retry_initial_delay_seconds,
+            backoff_multiplier=self._settings.retry_backoff_multiplier,
+            max_delay_seconds=self._settings.retry_max_delay_seconds,
+        )
+        return find_reviewed_variants(
+            next((item for item in items if item.developer_id == change.developer_id), None),
+            source_locale=change.source_locale,
+            source_text=change.source_text,
+            target_locales=target_locales,
+            settings=self._settings,
+        )
+
     def _translate_with_retry(
         self,
         change: SourceChange,
@@ -313,6 +349,16 @@ class DittoTranslationService:
             max_delay_seconds=self._settings.retry_max_delay_seconds,
         )
 
+    def _mark_outdated_variants(self, change: SourceChange, locales: tuple[str, ...]) -> None:
+        for locale in locales:
+            self._update_text_item_with_retry(
+                change,
+                locale=locale,
+                variant_id=self._settings.variant_id_for_locale(locale),
+                text=None,
+                status=NEEDS_ATTENTION_STATUS,
+            )
+
     def _update_ditto_targets(
         self,
         change: SourceChange,
@@ -320,23 +366,26 @@ class DittoTranslationService:
         target_locales: tuple[str, ...],
     ) -> tuple[str, ...]:
         updated_locales: list[str] = []
-        locale_updates: list[tuple[str, str, str | None]] = []
+        locale_updates: list[tuple[str, str, str | None, str | None]] = []
 
         if change.source_variant_id is None:
             source_variant_id = self._settings.variant_id_for_locale(change.source_locale)
             if source_variant_id is not None:
-                locale_updates.append((change.source_locale, change.source_text, source_variant_id))
+                locale_updates.append(
+                    (change.source_locale, change.source_text, source_variant_id, None)
+                )
 
         locale_updates.extend(
             (
                 locale,
                 translations[locale],
                 self._settings.variant_id_for_locale(locale),
+                MACHINE_TRANSLATED_STATUS,
             )
             for locale in target_locales
         )
 
-        for locale, text, variant_id in locale_updates:
+        for locale, text, variant_id, status in locale_updates:
             self._store.remember_outbound_update(
                 project_id=change.project_id,
                 developer_id=change.developer_id,
@@ -346,21 +395,8 @@ class DittoTranslationService:
                 ttl_seconds=self._settings.outbound_update_ttl_seconds,
             )
             try:
-                retry_call(
-                    lambda locale=locale, variant_id=variant_id, text=text: (
-                        self._ditto_client.update_text_item(
-                            project_id=change.project_id,
-                            developer_id=change.developer_id,
-                            locale=locale,
-                            variant_id=variant_id,
-                            text=text,
-                        )
-                    ),
-                    attempts=self._settings.ditto_retry_attempts,
-                    initial_delay_seconds=self._settings.ditto_retry_initial_delay_seconds,
-                    backoff_multiplier=self._settings.retry_backoff_multiplier,
-                    max_delay_seconds=self._settings.retry_max_delay_seconds,
-                    non_retryable_exceptions=(PermanentDittoApiError,),
+                self._update_text_item_with_retry(
+                    change, locale=locale, variant_id=variant_id, text=text, status=status
                 )
             except Exception:
                 self._store.forget_outbound_update(
@@ -373,6 +409,31 @@ class DittoTranslationService:
                 raise
             updated_locales.append(locale)
         return tuple(updated_locales)
+
+    def _update_text_item_with_retry(
+        self,
+        change: SourceChange,
+        *,
+        locale: str,
+        variant_id: str | None,
+        text: str | None,
+        status: str | None,
+    ) -> None:
+        retry_call(
+            lambda: self._ditto_client.update_text_item(
+                project_id=change.project_id,
+                developer_id=change.developer_id,
+                locale=locale,
+                variant_id=variant_id,
+                text=text,
+                status=status,
+            ),
+            attempts=self._settings.ditto_retry_attempts,
+            initial_delay_seconds=self._settings.ditto_retry_initial_delay_seconds,
+            backoff_multiplier=self._settings.retry_backoff_multiplier,
+            max_delay_seconds=self._settings.retry_max_delay_seconds,
+            non_retryable_exceptions=(PermanentDittoApiError,),
+        )
 
     def _extract_change(self, payload: dict[str, Any]) -> SourceChange | None:
         event = payload.get("event")
