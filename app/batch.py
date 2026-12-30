@@ -102,8 +102,14 @@ class BatchTranslationWorker:
             self._store.clear_flush_scheduled(project_id)
             items = self._store.pending(project_id)[: self._settings.flush_max_items]
             text_items = self._project_text_items(project_id) if items else {}
-            for source_locale, chunk in self._locale_chunks(items):
-                if self._clock() - started_at > self._settings.flush_time_budget_seconds:
+            for index, (source_locale, chunk) in enumerate(self._locale_chunks(items)):
+                elapsed_seconds = self._clock() - started_at
+                # The first chunk always runs: a slow listing would otherwise block every flush.
+                if (
+                    index > 0
+                    and text_items is not None
+                    and elapsed_seconds > self._settings.flush_time_budget_seconds
+                ):
                     break
                 totals += (
                     self._defer(project_id, chunk)

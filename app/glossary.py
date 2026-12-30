@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from app.config import Settings
-from app.source_locale import NON_COPY
+from app.source_locale import LINE_BREAK, NON_COPY
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +42,8 @@ class Glossary:
         }
 
     def exact_term(self, text: str, locale: str) -> str | None:
+        if LINE_BREAK.search(text.strip()):
+            return None
         copy = _normalize(text)
         return next(
             (
@@ -132,8 +134,12 @@ class DittoGlossary:
 
 def glossary_problems(translation: str, terms: Sequence[GlossaryTerm]) -> list[str]:
     copy = NON_COPY.sub("\0", translation)
+    lines = [line.strip() for line in LINE_BREAK.split(copy)]
+    unbroken = (" ".join(lines), "".join(lines))
     problems = [
-        f'must contain "{term.term}" exactly as written' for term in terms if term.term not in copy
+        f'must contain "{term.term}" exactly as written'
+        for term in terms
+        if not any(term.term in text for text in unbroken)
     ]
     for wording in dict.fromkeys(wording for term in terms for wording in term.disallowed):
         if any(_contains(term.term, wording) for term in terms):
