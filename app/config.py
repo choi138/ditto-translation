@@ -28,6 +28,8 @@ class Settings(BaseSettings):
         default_factory=_default_locale_variant_ids
     )
     ditto_force_variant_creation: bool = False
+    ditto_glossary_styleguide_ids: list[str] = Field(default_factory=list)
+    ditto_glossary_ttl_seconds: int = Field(default=300, ge=0)
 
     figma_api_token: str = ""
     figma_api_base_url: str = "https://api.figma.com/v1"
@@ -80,6 +82,11 @@ class Settings(BaseSettings):
     @classmethod
     def normalize_locale_mapping(cls, value: dict[str, str | None]) -> dict[str, str | None]:
         return {locale.strip(): variant_id for locale, variant_id in value.items()}
+
+    @field_validator("ditto_glossary_styleguide_ids")
+    @classmethod
+    def normalize_glossary_styleguide_ids(cls, value: list[str]) -> list[str]:
+        return [guide_id.strip() for guide_id in value if guide_id.strip()]
 
     @model_validator(mode="after")
     def validate_locale_mapping(self) -> Settings:

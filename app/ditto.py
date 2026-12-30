@@ -274,6 +274,24 @@ class DittoApiClient:
             if isinstance(developer_id := row.get("id"), str)
         }
 
+    def list_style_guides(self, *, developer_ids: Sequence[str]) -> list[dict[str, Any]]:
+        self._require_token()
+        response = self._client.get(
+            "styleguides",
+            headers={"Authorization": self._api_token.strip()},
+            params={"developerIds": ",".join(developer_ids)},
+        )
+        if not 200 <= response.status_code < 300:
+            logger.error("Ditto style guide listing failed status_code=%s", response.status_code)
+            raise DittoApiError(
+                f"Ditto style guide listing failed: status_code={response.status_code}"
+            )
+        payload = response.json()
+        guides = payload.get("styleguides") if isinstance(payload, dict) else None
+        if not isinstance(guides, list):
+            raise DittoApiError("Ditto style guide listing returned an unexpected shape")
+        return [guide for guide in guides if isinstance(guide, dict)]
+
     def rename_text_items(
         self,
         *,

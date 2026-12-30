@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 from app.ditto import DittoTextItem
 from app.queue import PendingTranslation, decode_pending, encode_pending, next_attempt_payload
+from app.translator import ItemContext
 
 
 @dataclass
@@ -94,6 +95,7 @@ class FakeScheduler:
 @dataclass
 class FakeBatchTranslator:
     calls: list[dict[str, str]] = field(default_factory=list)
+    contexts: list[dict[str, ItemContext]] = field(default_factory=list)
     failures_remaining: int = 0
     omit_ids: set[str] = field(default_factory=set)
 
@@ -103,8 +105,10 @@ class FakeBatchTranslator:
         source_locale: str,
         target_locales: tuple[str, ...],
         texts: Mapping[str, str],
+        contexts: Mapping[str, ItemContext] | None = None,
     ) -> dict[str, dict[str, str]]:
         self.calls.append(dict(texts))
+        self.contexts.append(dict(contexts or {}))
         if self.failures_remaining:
             self.failures_remaining -= 1
             raise RuntimeError("429 RESOURCE_EXHAUSTED")

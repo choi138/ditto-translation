@@ -22,6 +22,7 @@ from app.developer_ids import (
 )
 from app.ditto import DittoApiClient, DittoApiError
 from app.figma import FigmaApiClient, FigmaApiError
+from app.glossary import DittoGlossary
 from app.models import EventInProgressError
 from app.queue import (
     FLUSH_ENDPOINT_PATH,
@@ -33,6 +34,8 @@ from app.security import SignatureError
 from app.service import DittoTranslationService
 from app.store import TranslationStore
 from app.translator import GeminiTranslator
+
+GLOSSARY_TIMEOUT_SECONDS = 10.0
 
 
 class DeveloperIdAssignRequest(BaseModel):
@@ -258,6 +261,20 @@ def configure_logging(settings: Settings) -> None:
 
 
 @lru_cache
+def get_glossary() -> DittoGlossary:
+    settings = get_settings()
+    return DittoGlossary(
+        settings=settings,
+        client=DittoApiClient(
+            base_url=settings.ditto_api_base_url,
+            api_token=settings.ditto_api_token,
+            force_variant_creation=settings.ditto_force_variant_creation,
+            timeout_seconds=GLOSSARY_TIMEOUT_SECONDS,
+        ),
+    )
+
+
+@lru_cache
 def get_service() -> DittoTranslationService:
     settings = get_settings()
     store = TranslationStore(settings.sqlite_path)
@@ -266,6 +283,7 @@ def get_service() -> DittoTranslationService:
         model=settings.translation_model,
         timeout_seconds=settings.translation_timeout_seconds,
         batch_timeout_seconds=settings.translation_batch_timeout_seconds,
+        glossary=get_glossary(),
     )
     ditto_client = DittoApiClient(
         base_url=settings.ditto_api_base_url,
@@ -328,6 +346,7 @@ def get_batch_worker() -> BatchTranslationWorker:
             model=settings.translation_model,
             timeout_seconds=settings.translation_timeout_seconds,
             batch_timeout_seconds=settings.translation_batch_timeout_seconds,
+            glossary=get_glossary(),
         ),
         ditto_client=DittoApiClient(
             base_url=settings.ditto_api_base_url,

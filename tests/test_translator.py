@@ -1,45 +1,13 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
 from typing import cast
 
 import pytest
 from google.genai import types
 
-from app.translator import SYSTEM_INSTRUCTION, GeminiClient, GeminiTranslator, TranslationError
-
-
-@dataclass
-class FakeGenerateContentResponse:
-    text: object = "{}"
-
-
-class FakeModels:
-    def __init__(
-        self,
-        *,
-        response: object | None = None,
-        error: Exception | None = None,
-    ) -> None:
-        self.response = response if response is not None else FakeGenerateContentResponse()
-        self.error = error
-        self.calls: list[dict[str, object]] = []
-
-    def generate_content(self, **body: object) -> object:
-        self.calls.append(body)
-        if self.error is not None:
-            raise self.error
-        return self.response
-
-
-@dataclass
-class FakeGeminiClient:
-    models: FakeModels
-
-
-def fake_client(models: FakeModels) -> GeminiClient:
-    return cast(GeminiClient, FakeGeminiClient(models))
+from app.translator import SYSTEM_INSTRUCTION, GeminiTranslator, TranslationError
+from tests.gemini_fakes import FakeGenerateContentResponse, FakeModels, fake_client
 
 
 def test_gemini_translator_requests_structured_json_output() -> None:
