@@ -269,7 +269,8 @@ class BatchTranslationWorker:
             ],
         )
         outcome = self._settle_failures(project_id, chunk, failed) + _ChunkOutcome(
-            marked_outdated=marked_outdated
+            protected=sum(len(variants.texts) for variants in reviewed.values()),
+            marked_outdated=marked_outdated,
         )
         chunk = [item for item in chunk if item.developer_id not in failed]
 
@@ -359,11 +360,7 @@ class BatchTranslationWorker:
         return (
             outcome
             + self._settle_failures(project_id, ready, failed)
-            + _ChunkOutcome(
-                translated=translated,
-                leaf_texts=tuple(leaf_texts),
-                protected=sum(len(reviewed[item.developer_id].texts) for item in ready),
-            )
+            + _ChunkOutcome(translated=translated, leaf_texts=tuple(leaf_texts))
         )
 
     def _write_all(

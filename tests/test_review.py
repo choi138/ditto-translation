@@ -322,3 +322,20 @@ def test_flush_logs_counts_of_kept_variants_without_text(
         if record.getMessage().startswith("Kept reviewed Ditto variants")
     ] == ["Kept reviewed Ditto variants project=app protected=3 marked_outdated=2"]
     assert not any(text in caplog.text for text in ("Save", "Close", "閉じる", "저장"))
+
+
+@pytest.mark.parametrize("omitted", [True, False])
+def test_flush_counts_kept_variants_when_the_translation_fails(
+    settings: Settings, caplog: pytest.LogCaptureFixture, omitted: bool
+) -> None:
+    flusher = Flusher(settings, text_item("a", ko=("저장", None), en=("Save", "FINAL")))
+    if omitted:
+        flusher.translator.omit_ids = {"a"}
+    else:
+        flusher.translator.failures_remaining = settings.translation_retry_attempts
+
+    with caplog.at_level(logging.INFO):
+        result = flusher.flush(a="저장하기")
+
+    assert result.deferred == 1
+    assert "project=app protected=1 marked_outdated=1" in caplog.text
